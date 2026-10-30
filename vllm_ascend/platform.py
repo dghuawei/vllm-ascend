@@ -245,11 +245,24 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
+        from vllm.v1.attention.backend import AttentionType  # type: ignore
+
         use_compress = getattr(attn_selector_config, "use_compress", False)
         use_mla = attn_selector_config.use_mla
         use_sparse = attn_selector_config.use_sparse
         key = (use_mla, use_sparse)
         backend_key = (*key, use_compress)
+
+        kv_cache_dtype = getattr(attn_selector_config, "kv_cache_dtype", None)
+        if (
+            isinstance(kv_cache_dtype, str)
+            and kv_cache_dtype.startswith("kvarn")
+            and not use_mla
+            and not use_sparse
+            and not use_compress
+            and getattr(attn_selector_config, "attn_type", None) == AttentionType.DECODER
+        ):
+            return "vllm_ascend.attention.kvarn_v1.AscendKVarNBackend"
 
         if not attn_selector_config.use_pcp and _validate_fa3_backend(key, attn_selector_config):
             return "vllm_ascend.attention.fa3_v1.AscendFABackend"
@@ -508,6 +521,9 @@ class NPUPlatform(Platform):
         from vllm_ascend.quantization.methods.kv_cache.turboquant.config import validate_turboquant
 
         validate_turboquant(vllm_config)
+        from vllm_ascend.quantization.methods.kv_cache.kvarn.config import validate_kvarn
+
+        validate_kvarn(vllm_config)
         if vllm_config.cache_config.cache_dtype == "fp8" or vllm_config.attention_config.indexer_kv_dtype == "fp8":
             assert get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
 

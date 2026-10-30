@@ -46,9 +46,10 @@ from vllm.config.cache import CacheConfig
 from vllm.logger import logger
 
 # The upstream Literal that gates ``cache_dtype``. We widen it to also accept
-# ``"int8"`` (DeepSeek V4 Ascend MLA KV cache dtype) and ``"mxfp8"`` (C8-MXFP
-# KV cache on the QFA path). Keep the existing members verbatim so other
-# behavior is unchanged.
+# ``"int8"`` (DeepSeek V4 Ascend MLA KV cache dtype), ``"mxfp8"`` (C8-MXFP
+# KV cache on the QFA path) and the KVarN presets (runtime variance-normalized
+# KV-cache quantization, uint8 packed tile records). Keep the existing members
+# verbatim so other behavior is unchanged.
 _ORIG_CACHE_DTYPE = _cache_mod.CacheDType
 _CACHE_DTYPE_WITH_ASCEND = typing.Literal[
     "auto",
@@ -70,6 +71,10 @@ _CACHE_DTYPE_WITH_ASCEND = typing.Literal[
     "nvfp4_4over6",
     "int8",
     "mxfp8",
+    "kvarn_k4v2_g128",
+    "kvarn_k4v4_g128",
+    "kvarn_k4v2_g64",
+    "kvarn_k4v4_g64",
 ]
 
 
@@ -96,9 +101,10 @@ def _apply_kv_cache_dtype_int8_patch() -> None:
     call multiple times / across plugin entry points (the ``force`` flag
     rebuilds even though ``__pydantic_complete__`` is already True).
     """
-    # Idempotency: if int8 is already accepted, nothing to do.
+    # Idempotency: if every Ascend dtype is already accepted, nothing to do.
     existing_args = getattr(_ORIG_CACHE_DTYPE, "__args__", ())
-    if "int8" in existing_args and "mxfp8" in existing_args:
+    _required = ("int8", "mxfp8", "kvarn_k4v2_g128", "kvarn_k4v4_g128")
+    if all(d in existing_args for d in _required):
         return
 
     _cache_mod.CacheDType = _CACHE_DTYPE_WITH_ASCEND
@@ -114,7 +120,9 @@ def _apply_kv_cache_dtype_int8_patch() -> None:
         raise_errors=True,
         _parent_namespace_depth=1,
     )
-    logger.info("Patched CacheConfig.cache_dtype to accept 'int8' and 'mxfp8' (Ascend KV cache dtypes).")
+    logger.info(
+        "Patched CacheConfig.cache_dtype to accept 'int8', 'mxfp8' and 'kvarn_*' "
+        "(Ascend KV cache dtypes).")
 
 
 _apply_kv_cache_dtype_int8_patch()

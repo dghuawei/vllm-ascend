@@ -3,9 +3,9 @@
 
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
+from typing import Self
 
 import torch
-from typing_extensions import Self
 from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
@@ -369,6 +369,58 @@ class AscendCircularBufferSpec(CircularBufferSpec):
         return all(isinstance(spec, AscendCircularBufferSpec) for spec in kv_cache_specs.values())
 
 
+@dataclass(frozen=True, kw_only=True)
+class AscendKVarNFullAttentionSpec(FullAttentionSpec):
+    """Dense GQA KV cache stored as packed KVarN tile records.
+
+    Each (block, kv-head) cell holds one uint8 record of
+    ``state_content_bytes`` = ``tile_bytes_aligned`` covering
+    ``tokens_per_state`` = ``group`` tokens (one KVarN tile: packed K bits +
+    K scales + packed V bits + V scales). The page-size math of the base
+    ``AttentionSpec`` then yields exactly ``num_kv_heads * tile_bytes`` per
+    block, which is what the runner allocates and what
+    ``AscendKVarNBackend.get_kv_cache_shape`` views it as.
+    """
+
+    cache_dtype_str: str = ""
+
+    @classmethod
+    def merge(cls, specs: list[Self]) -> Self:
+        """Merge identical KVarN specs without losing the packed fields.
+
+        The base ``FullAttentionSpec.merge`` reconstructs a plain base
+        instance and would drop ``state_content_bytes``/``tokens_per_state``
+        (and with them the compressed page size), so preserve them here.
+        """
+        assert all(isinstance(spec, cls) for spec in specs), (
+            "All attention layers in the same KV cache group must be "
+            "AscendKVarNFullAttentionSpec."
+        )
+        first = specs[0]
+        for spec in specs[1:]:
+            if (
+                spec.block_size != first.block_size
+                or spec.num_kv_heads != first.num_kv_heads
+                or spec.head_size != first.head_size
+                or spec.dtype != first.dtype
+                or spec.state_content_bytes != first.state_content_bytes
+                or spec.tokens_per_state != first.tokens_per_state
+                or spec.cache_dtype_str != first.cache_dtype_str
+            ):
+                raise ValueError(
+                    "All KVarN attention layers in the same KV cache group "
+                    "must have identical specs.")
+        return first
+
+    def is_uniform_with_collection(self, kv_cache_specs: dict[str, KVCacheSpec]) -> bool:
+        return all(
+            isinstance(spec, AscendKVarNFullAttentionSpec)
+            and spec.cache_dtype_str == self.cache_dtype_str
+            and spec.block_size == self.block_size
+            for spec in kv_cache_specs.values()
+        )
+
+
 def register_ascend_kv_cache_specs() -> None:
     from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
     from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
@@ -399,4 +451,10 @@ def register_ascend_kv_cache_specs() -> None:
         kvcache_spec_cls=AscendIndexerKPoolTailSpec,
         manager_class=KpoolTailManager,
         uniform_type_base_spec=AscendIndexerKPoolTailSpec,
+    )
+
+    KVCacheSpecRegistry.register(
+        kvcache_spec_cls=AscendKVarNFullAttentionSpec,
+        manager_class=FullAttentionManager,
+        uniform_type_base_spec=FullAttentionSpec,
     )

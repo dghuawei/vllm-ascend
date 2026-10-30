@@ -97,6 +97,32 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Valid values: 0 (default, sequential applies) or 1 (overlap).
     # This configuration is not sensitive.
     "VLLM_ASCEND_LORA_MOE_OVERLAP": lambda: _strict_binary_env("VLLM_ASCEND_LORA_MOE_OVERLAP"),
+    # KVarN KV-cache quantization: number of alternating column/row std-norm
+    # iterations in the log-domain variance-normalization (Sinkhorn) loop.
+    # The KVarN default is 8 (converges by ~4; validated lossless vs 16).
+    # This configuration is not sensitive.
+    "KVARN_SINKHORN_ITERS": lambda: int(os.getenv("KVARN_SINKHORN_ITERS", "8")),
+    # KVarN KV-cache quantization: first N tokens per request stay in fp16
+    # (attention-sink block, never quantized). Default 128 (= one tile).
+    # This configuration is not sensitive.
+    "KVARN_SINK_TOKENS": lambda: int(os.getenv("KVARN_SINK_TOKENS", "128")),
+    # KVarN KV-cache quantization: memory budget of the fp16 tail pool.
+    # Interpreted as a share of the post-weight usable envelope when the
+    # model weight size is known, otherwise as a fraction of total device
+    # memory. Unset (default) selects the KVarN built-in defaults.
+    # This configuration is not sensitive.
+    "KVARN_POOL_MEM_FRAC": lambda: os.getenv("KVARN_POOL_MEM_FRAC"),
+    # KVarN KV-cache quantization: optional RTN outlier-quantile in (0, 0.5),
+    # e.g. "0.005" clips the per-row range to percentiles [q, 1-q] at
+    # quantize time. Empty (default) uses plain min/max.
+    # This configuration is not sensitive.
+    "KVARN_RTN_QUANTILE": lambda: os.getenv("KVARN_RTN_QUANTILE", ""),
+    # KVarN KV-cache quantization: row budget (tokens) of the shared fp16
+    # materialize buffer used by the decode/prefill attention path. Batches
+    # whose total KV rows exceed it are split into multiple attention calls.
+    # Default 32768 (~128 MB for 8 KV heads x 128 head dim, K+V).
+    # This configuration is not sensitive.
+    "KVARN_MAT_ROWS": lambda: int(os.getenv("KVARN_MAT_ROWS") or 32768),
 }
 
 # end-env-vars-definition

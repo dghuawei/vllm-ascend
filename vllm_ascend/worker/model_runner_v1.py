@@ -272,6 +272,7 @@ from vllm_ascend.attention.dsa_v41 import (
 )
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
+    AscendKVarNFullAttentionSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
     AscendSlidingWindowMLASpec,
@@ -279,6 +280,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_storage_block_size,
     requires_padded_page_layout,
 )
+from vllm_ascend.quantization.methods.kv_cache.kvarn import is_kvarn
 from vllm_ascend.core.profiling_chunk_predictor import (
     _finish_profiling_chunk_timing,
     _start_profiling_chunk_timing,
@@ -4704,6 +4706,31 @@ class NPUModelRunner(GPUModelRunner):
     def _is_c8_mxfp_kv_cache(self, spec: AttentionSpec) -> bool:
         return type(spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(self.vllm_config)
 
+    def _kvarn_cache_spec(self, spec: FullAttentionSpec) -> AscendKVarNFullAttentionSpec:
+        """Re-type a dense full-attention spec as a packed KVarN tile spec.
+
+        The stock spec carries num_kv_heads / head_size / block_size from the
+        layer; the KVarN view reinterprets the page as
+        ``num_kv_heads * tile_bytes_aligned`` uint8 per block covering
+        ``group`` tokens per stored state.
+        """
+        from vllm_ascend.quantization.methods.kv_cache.kvarn.config import (
+            KVarNConfig,
+        )
+
+        cache_dtype = self.vllm_config.cache_config.cache_dtype
+        cfg = KVarNConfig.from_cache_dtype(cache_dtype, spec.head_size)
+        return AscendKVarNFullAttentionSpec(
+            block_size=cfg.group,
+            num_kv_heads=spec.num_kv_heads,
+            head_size=spec.head_size,
+            head_size_v=spec.head_size_v,
+            dtype=torch.uint8,
+            state_content_bytes=cfg.tile_bytes_aligned,
+            tokens_per_state=cfg.group,
+            cache_dtype_str=cache_dtype,
+        )
+
     def _fill_c8_mxfp_v_scale_caches(self, kv_caches: dict[str, Any]) -> None:
         """Initialize V scales and retain views for physical-page reassignment.
 
@@ -5238,6 +5265,21 @@ class NPUModelRunner(GPUModelRunner):
                             kv_cache_raw_tensors[layer_name_inner] = (
                                 self._allocate_int8_cache_tensor(k_tensor_size, alignment),
                             )
+                elif (
+                    isinstance(layer_kv_cache_spec[layer_name], AscendKVarNFullAttentionSpec)
+                    and layer_name not in kv_cache_raw_tensors
+                ):
+                    # KVarN keeps one packed uint8 record tensor per layer
+                    # (no K/V split): num_blocks * num_kv_heads * tile_bytes.
+                    current_kv_cache_spec = layer_kv_cache_spec[layer_name]
+                    tensor_size = (
+                        kv_cache_config.num_blocks
+                        * current_kv_cache_spec.page_size_bytes
+                    )
+                    for layer_name_inner in shared_layers:
+                        kv_cache_raw_tensors[layer_name_inner] = (
+                            self._allocate_int8_cache_tensor(tensor_size, alignment),
+                        )
                 elif "attn" in layer_name and layer_name not in kv_cache_raw_tensors and not use_mamba:
                     # NOTE: We need to init k cache tensor (nope cache tensor in mla) and
                     # v cache tensor (rope cache tensor in mla) separately to support prefill disaggregation,
@@ -5416,6 +5458,26 @@ class NPUModelRunner(GPUModelRunner):
                     if not isinstance(raw, torch.Tensor):
                         raise ValueError("C8_MXFP requires one combined raw allocation per layer.")
                     kv_caches[layer_name] = mxfp_cache_views_for_spec(raw, current_kv_cache_spec, kernel_block_size)
+                    continue
+
+                if isinstance(current_kv_cache_spec, AscendKVarNFullAttentionSpec):
+                    from vllm_ascend.attention.kvarn_v1 import AscendKVarNBackend
+
+                    raw = kv_cache_raw_tensors[layer_name][0]
+                    num_blocks = (
+                        raw.numel()
+                        // current_kv_cache_spec.page_size_bytes
+                    )
+                    shape = AscendKVarNBackend.get_kv_cache_shape(
+                        num_blocks,
+                        current_kv_cache_spec.block_size,
+                        current_kv_cache_spec.num_kv_heads,
+                        current_kv_cache_spec.head_size,
+                        cache_dtype_str=current_kv_cache_spec.cache_dtype_str,
+                    )
+                    kv_caches[layer_name] = (
+                        raw.view(torch.uint8).view(shape),
+                    )
                     continue
 
                 if layer_name in layer_tuple_strides:
@@ -6180,6 +6242,8 @@ class NPUModelRunner(GPUModelRunner):
                 if spec := attn_module.get_kv_cache_spec(self.vllm_config):
                     if self._is_c8_mxfp_kv_cache(spec):
                         spec = mxfp_cache_spec(spec)
+                    if is_kvarn(self.vllm_config):
+                        spec = self._kvarn_cache_spec(spec)
                     kv_cache_spec[layer_name] = spec
                     attn_layer_names.add(layer_name)
             elif isinstance(attn_module, MLAAttention):

@@ -85,7 +85,15 @@ def _widen_cache_dtype_literal_for_worker() -> None:
     from vllm.config.cache import CacheConfig
 
     existing_args = getattr(_cache_mod.CacheDType, "__args__", ())
-    missing = tuple(d for d in ("int8", "mxfp8") if d not in existing_args)
+    _kvarn_dtypes = (
+        "kvarn_k4v2_g128",
+        "kvarn_k4v4_g128",
+        "kvarn_k4v2_g64",
+        "kvarn_k4v4_g64",
+    )
+    missing = tuple(
+        d for d in ("int8", "mxfp8", *_kvarn_dtypes) if d not in existing_args
+    )
     if missing:
         # Derive from the current upstream Literal and append the Ascend-only
         # dtypes so no upstream member is dropped.
@@ -111,6 +119,11 @@ def _widen_cache_dtype_literal_for_worker() -> None:
     # mapping must exist even though the C8 caches are allocated as raw int8
     # bytes.
     _torch_utils.STR_DTYPE_TO_TORCH_DTYPE.setdefault("mxfp8", torch.float8_e4m3fn)
+
+    # KVarN caches are uint8 packed tile records; Attention.__init__ resolves
+    # the dtype string via this map before the KVarN backend takes over.
+    for _kvarn_dtype in _kvarn_dtypes:
+        _torch_utils.STR_DTYPE_TO_TORCH_DTYPE.setdefault(_kvarn_dtype, torch.uint8)
 
     # Unconditional rebind: the selector's module-global CacheDType must point
     # at the widened Literal regardless of import order / fork inheritance.
