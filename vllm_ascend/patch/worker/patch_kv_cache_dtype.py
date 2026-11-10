@@ -90,6 +90,8 @@ def _widen_cache_dtype_literal_for_worker() -> None:
         "kvarn_k4v4_g128",
         "kvarn_k4v2_g64",
         "kvarn_k4v4_g64",
+        "kvarn_mla_k4_g128",
+        "kvarn_mla_k4_g64",
     )
     missing = tuple(
         d for d in ("int8", "mxfp8", *_kvarn_dtypes) if d not in existing_args

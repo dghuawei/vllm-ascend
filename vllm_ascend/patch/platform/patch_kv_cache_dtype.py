@@ -75,6 +75,8 @@ _CACHE_DTYPE_WITH_ASCEND = typing.Literal[
     "kvarn_k4v4_g128",
     "kvarn_k4v2_g64",
     "kvarn_k4v4_g64",
+    "kvarn_mla_k4_g128",
+    "kvarn_mla_k4_g64",
 ]
 
 
@@ -103,7 +105,7 @@ def _apply_kv_cache_dtype_int8_patch() -> None:
     """
     # Idempotency: if every Ascend dtype is already accepted, nothing to do.
     existing_args = getattr(_ORIG_CACHE_DTYPE, "__args__", ())
-    _required = ("int8", "mxfp8", "kvarn_k4v2_g128", "kvarn_k4v4_g128")
+    _required = ("int8", "mxfp8", "kvarn_k4v2_g128", "kvarn_mla_k4_g128")
     if all(d in existing_args for d in _required):
         return
 

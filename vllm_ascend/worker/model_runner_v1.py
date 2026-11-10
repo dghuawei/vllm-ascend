@@ -281,6 +281,10 @@ from vllm_ascend.core.kv_cache_interface import (
     requires_padded_page_layout,
 )
 from vllm_ascend.quantization.methods.kv_cache.kvarn import is_kvarn
+from vllm_ascend.quantization.methods.kv_cache.kvarn.mla import (
+    KVARN_MLA_CACHE_DTYPES,
+    KVARN_MLA_PRESETS,
+)
 from vllm_ascend.core.profiling_chunk_predictor import (
     _finish_profiling_chunk_timing,
     _start_profiling_chunk_timing,
@@ -6259,7 +6263,22 @@ class NPUModelRunner(GPUModelRunner):
                     cache_sparse_sfa_turboquant = bool(
                         getattr(impl, "enable_sparse_sfa_turboquant", False)
                     )
-                    if cache_sparse_sfa_turboquant:
+                    cache_dtype = self.vllm_config.cache_config.cache_dtype
+                    cache_sparse_sfa_kvarn = isinstance(cache_dtype, str) and (
+                        cache_dtype in KVARN_MLA_CACHE_DTYPES)
+                    if cache_sparse_sfa_kvarn:
+                        from vllm_ascend.quantization.methods.kv_cache.kvarn.mla import (
+                            kvarn_mla_tile_layout,
+                        )
+
+                        head_size = kvarn_mla_tile_layout(
+                            self.model_config.hf_text_config.kv_lora_rank,
+                            self.model_config.hf_text_config.qk_rope_head_dim,
+                            KVARN_MLA_PRESETS[cache_dtype]["group"],
+                            KVARN_MLA_PRESETS[cache_dtype]["bits"],
+                        )[6]
+                        dtype = torch.uint8
+                    elif cache_sparse_sfa_turboquant:
                         head_size = get_tq_fused_slot_bytes(
                             self.model_config.hf_text_config.kv_lora_rank,
                             self.model_config.hf_text_config.qk_rope_head_dim,
@@ -6291,6 +6310,7 @@ class NPUModelRunner(GPUModelRunner):
                         cache_dtype_str=self.vllm_config.cache_config.cache_dtype,
                         cache_sparse_sfa_c8=cache_sparse_sfa_c8,
                         cache_sparse_sfa_turboquant=cache_sparse_sfa_turboquant,
+                        cache_sparse_sfa_kvarn=cache_sparse_sfa_kvarn,
                         store_on_host=self.sparse_kv_offload_enabled,
                         model_version=model_version,
                         indexes_kv_by_block_stride=indexes_kv_by_block_stride,

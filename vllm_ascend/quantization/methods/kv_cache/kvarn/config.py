@@ -404,24 +404,41 @@ def validate_kvarn(vllm_config) -> None:
     Called from ``NPUPlatform.check_and_update_config``. Applies the MVP
     constraints of the materialize path: eager execution (the metadata
     builder mutates pool state between steps), no prefix caching (shared
-    blocks would bypass the per-request pool accounting), no speculative
-    decoding, and scheduler concurrency capped to what the fp16 tail pool
-    budget supports.
+    blocks would bypass the per-request pool accounting), and no
+    speculative decoding.
     """
+    from vllm_ascend.quantization.methods.kv_cache.kvarn.mla import KVARN_MLA_PRESETS
+
     cache_config = vllm_config.cache_config
     cache_dtype = cache_config.cache_dtype
     if not isinstance(cache_dtype, str) or not cache_dtype.startswith("kvarn"):
         return
+    is_mla_dtype = cache_dtype in KVARN_MLA_PRESETS
 
-    if vllm_config.model_config.use_mla:
-        raise ValueError(
-            "KVarN dense-GQA path does not support MLA models; the KVarN MLA "
-            "path (kvarn_mla_*) is not yet available on Ascend."
-        )
+    if is_mla_dtype:
+        if not vllm_config.model_config.use_mla:
+            raise ValueError(f"KVarN dtype {cache_dtype!r} quantizes the MLA latent and "
+                "requires an MLA model.")
+        from vllm_ascend.utils import model_uses_sfa_sparse
 
-    group = KVARN_PRESETS[cache_dtype]["group"]
-    if cache_config.block_size != group:
-        raise ValueError(f"KVarN dtype {cache_dtype!r} requires --block-size {group}, got {cache_config.block_size}.")
+        if not model_uses_sfa_sparse(vllm_config.model_config):
+            raise ValueError(
+                "KVarN MLA on Ascend currently supports sparse-MLA (SFA) "
+                "models only (e.g. GLM-5.x); dense-MLA is not yet wired."
+            )
+        group = KVARN_MLA_PRESETS[cache_dtype]["group"]
+        if cache_config.block_size != group:
+            raise ValueError(
+                f"KVarN dtype {cache_dtype!r} requires --block-size {group}, got {cache_config.block_size}."
+            )
+    else:
+        if vllm_config.model_config.use_mla:
+            raise ValueError("KVarN dense-GQA path does not support MLA models; use a kvarn_mla_* dtype instead.")
+        group = KVARN_PRESETS[cache_dtype]["group"]
+        if cache_config.block_size != group:
+            raise ValueError(
+                f"KVarN dtype {cache_dtype!r} requires --block-size {group}, got {cache_config.block_size}."
+            )
 
     if vllm_config.speculative_config is not None:
         raise ValueError("KVarN on Ascend does not yet support speculative decoding.")
@@ -433,12 +450,26 @@ def validate_kvarn(vllm_config) -> None:
         )
 
     if not vllm_config.model_config.enforce_eager:
-        vllm_config.model_config.enforce_eager = True
-        from vllm.logger import logger as _logger
+        if is_mla_dtype:
+            # The SFA path declares AttentionCGSupport.NEVER, which disables
+            # full ACL-graph capture while leaving piecewise torch.compile
+            # active (attention is an opaque op and runs eagerly inside it).
+            # So compilation mode can stay on; only full graphs are blocked.
+            from vllm.logger import logger as _logger
 
-        _logger.info(
-            "KVarN KV cache on Ascend currently requires eager execution; forcing model_config.enforce_eager=True."
-        )
+            _logger.info(
+                "KVarN MLA on Ascend: full graph capture is not supported; "
+                "cudagraph mode is downgraded to NONE by the backend. "
+                "Piecewise compilation stays available."
+            )
+        else:
+            vllm_config.model_config.enforce_eager = True
+            from vllm.logger import logger as _logger
+
+            _logger.info(
+                "KVarN dense-GQA path on Ascend currently requires eager "
+                "execution; forcing model_config.enforce_eager=True."
+            )
 
     if cache_config.enable_prefix_caching:
         cache_config.enable_prefix_caching = False
@@ -449,8 +480,15 @@ def validate_kvarn(vllm_config) -> None:
             "disabling cache_config.enable_prefix_caching."
         )
 
-    # Cap scheduler concurrency so the fp16 tail pool fits its memory budget
-    # (mirrors the KVarN reference platform's check_and_update_config).
+    if is_mla_dtype:
+        # The MLA latent pool is tiny (one shared latent head); the
+        # structural cap in the SFA builder suffices.
+        return
+
+    # Dense-GQA path: cap scheduler concurrency so the fp16 tail pool fits
+    # its memory budget (mirrors the KVarN reference platform's
+    # check_and_update_config). The MLA latent pool is one shared head and
+    # needs no capping.
     hf = getattr(vllm_config.model_config, "hf_text_config", None)
     num_kv_heads = getattr(hf, "num_key_value_heads", None) or getattr(hf, "num_attention_heads", 8)
     hidden = getattr(hf, "hidden_size", None)

@@ -105,6 +105,9 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     # indexer spec.
     cache_sparse_sfa_c8: bool = False
     cache_sparse_sfa_turboquant: bool = False
+    # KVarN MLA: the main cache holds packed uint8 tile records
+    # (head_size = record bytes / group tokens).
+    cache_sparse_sfa_kvarn: bool = False
     store_on_host: bool = False
     # Ascend kernels consume padded pages through an explicit physical block
     # stride. vLLM main removed this field from AttentionSpec, but it remains
@@ -114,7 +117,11 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     @property
     def uses_packed_sfa_main_cache(self) -> bool:
         """Whether the SFA main cache is stored in one packed tensor."""
-        return self.cache_sparse_sfa_c8 or self.cache_sparse_sfa_turboquant
+        return (
+            self.cache_sparse_sfa_c8
+            or self.cache_sparse_sfa_turboquant
+            or self.cache_sparse_sfa_kvarn
+        )
 
     @property
     def real_page_size_bytes(self) -> int:

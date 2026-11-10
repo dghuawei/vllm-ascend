@@ -263,6 +263,15 @@ class NPUPlatform(Platform):
             and getattr(attn_selector_config, "attn_type", None) == AttentionType.DECODER
         ):
             return "vllm_ascend.attention.kvarn_v1.AscendKVarNBackend"
+        if (
+            isinstance(kv_cache_dtype, str)
+            and kv_cache_dtype.startswith("kvarn_mla")
+            and use_mla
+            and use_sparse
+            and not use_compress
+            and getattr(attn_selector_config, "attn_type", None) == AttentionType.DECODER
+        ):
+            return "vllm_ascend.attention.kvarn_sfa_v1.AscendKVarNSFABackend"
 
         if not attn_selector_config.use_pcp and _validate_fa3_backend(key, attn_selector_config):
             return "vllm_ascend.attention.fa3_v1.AscendFABackend"

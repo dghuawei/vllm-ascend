@@ -1,0 +1,172 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""KVarN MLA latent tile quantization (pure PyTorch).
+
+Ported from github.com/huawei-csl/KVarN
+(``vllm/v1/attention/backends/mla/triton_mla.py``: ``kvarn_mla_tile_layout``
+and ``_kvarn_batched_flush``). One record per (block) covers ``group``
+tokens of the shared MLA latent (``kv_lora_rank`` dims) plus the fp16 rope
+part, which is never quantized:
+
+    | packed latent int4 (token-major) | scale[R] fp16 | zp[R] fp16 |
+    | s_row[G] fp16 | rope [G, ROPE] fp16 |
+
+The latent is stored Hadamard-rotated; scale/zp are per-channel with the
+per-channel Sinkhorn scale absorbed, s_row is the per-token Sinkhorn scale.
+Reconstruction:
+``lat[t, c] = (q4[t, c] * scale[c] + zp[c]) * s_row[t]`` (rotated frame).
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+from vllm_ascend.quantization.methods.kv_cache.kvarn.sinkhorn import (
+    variance_normalize_batched,
+)
+
+# MLA presets: the tile must equal the KV-cache block size.
+KVARN_MLA_PRESETS: dict[str, dict] = {
+    "kvarn_mla_k4_g128": {"bits": 4, "group": 128},
+    "kvarn_mla_k4_g64": {"bits": 4, "group": 64},
+}
+KVARN_MLA_CACHE_DTYPES = tuple(KVARN_MLA_PRESETS.keys())
+
+_H_CACHE: dict[tuple[int, str], torch.Tensor] = {}
+
+
+def kvarn_hadamard(n: int, device: torch.device) -> torch.Tensor:
+    """Orthonormal Sylvester Hadamard matrix (self-inverse), fp16."""
+    key = (n, str(device))
+    if key not in _H_CACHE:
+        h = torch.ones(1, 1, dtype=torch.float32)
+        while h.shape[0] < n:
+            h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+        assert h.shape == (n, n)
+        _H_CACHE[key] = (h / math.sqrt(n)).to(device=device, dtype=torch.float16)
+    return _H_CACHE[key]
+
+
+def kvarn_mla_tile_layout(
+    kv_lora_rank: int, rope_dim: int, group: int, bits: int
+) -> tuple[int, int, int, int, int, int, int]:
+    """Byte layout of one MLA tile record.
+
+    Returns (NB, SC, ZP, SR, RP, REC, head_bytes):
+      NB  packed latent bytes (G * R * bits / 8)
+      SC  offset of scale[R] fp16
+      ZP  offset of zp[R] fp16
+      SR  offset of s_row[G] fp16
+      RP  offset of the fp16 rope part
+      REC total record bytes (= G * head_bytes)
+    """
+    nb = kv_lora_rank * group * bits // 8
+    sc = nb
+    zp = sc + kv_lora_rank * 2
+    sr = zp + kv_lora_rank * 2
+    rp = sr + group * 2
+    rec = rp + group * rope_dim * 2
+    assert bits == 4, "MLA tile currently validates 4-bit only"
+    assert rec % group == 0
+    return nb, sc, zp, sr, rp, rec, rec // group
+
+
+def kvarn_mla_config(cache_dtype: str) -> tuple[int, int]:
+    """(bits, group) for an MLA preset string."""
+    if cache_dtype not in KVARN_MLA_PRESETS:
+        valid = ", ".join(KVARN_MLA_CACHE_DTYPES)
+        raise ValueError(f"Unknown KVarN MLA cache dtype: {cache_dtype!r}. Valid: {valid}")
+    p = KVARN_MLA_PRESETS[cache_dtype]
+    return p["bits"], p["group"]
+
+
+def kvarn_mla_flush(
+    latent_tiles: torch.Tensor,
+    rope_tiles: torch.Tensor,
+    bits: int,
+    sinkhorn_iters: int = 8,
+) -> torch.Tensor:
+    """Quantize rotated MLA tiles into packed records.
+
+    Args:
+        latent_tiles: ``[N, G, R]`` fp16 — ROTATED (Hadamard) latents.
+        rope_tiles: ``[N, G, ROPE]`` — roped k_pe, stored verbatim as fp16.
+        bits: latent bit-width (4).
+        sinkhorn_iters: log-domain variance-normalization iterations.
+
+    Returns:
+        ``[N, REC]`` uint8 records (see ``kvarn_mla_tile_layout``).
+    """
+    N, G, R = latent_tiles.shape
+    ROPE = rope_tiles.shape[-1]
+    NB, SC, ZP, SR, RP, REC, _ = kvarn_mla_tile_layout(R, ROPE, G, bits)
+    qmax = (1 << bits) - 1
+
+    # [N, R, G] orientation: rows = channels, cols = tokens-in-tile.
+    m = latent_tiles.transpose(1, 2).float().contiguous()
+    balanced, s_col, s_row = variance_normalize_batched(m, iterations=sinkhorn_iters)
+    # s_col [N,1,G] = per-token; s_row [N,R,1] = per-channel.
+
+    lo = balanced.amin(2, keepdim=True)
+    hi = balanced.amax(2, keepdim=True)
+    scale = ((hi - lo) / qmax).clamp_min(1e-8)  # [N, R, 1]
+    q = torch.clamp(torch.round((balanced - lo) / scale), 0, qmax).to(torch.uint8)
+
+    scale_abs = (scale * s_row).squeeze(2).to(torch.float16)  # [N, R]
+    zp_abs = (lo * s_row).squeeze(2).to(torch.float16)  # [N, R]
+    per_tok = s_col.squeeze(1).to(torch.float16)  # [N, G]
+
+    # Token-major nibble pack: low nibble = even channel, high = odd.
+    qT = q.transpose(1, 2).contiguous()  # [N, G, R]
+    packed = qT[:, :, 0::2] | (qT[:, :, 1::2] << 4)  # [N, G, R//2]
+
+    rec = torch.empty(N, REC, dtype=torch.uint8, device=latent_tiles.device)
+    rec[:, :NB] = packed.reshape(N, NB)
+    rec[:, SC : SC + R * 2] = scale_abs.view(torch.uint8).reshape(N, R * 2)
+    rec[:, ZP : ZP + R * 2] = zp_abs.view(torch.uint8).reshape(N, R * 2)
+    rec[:, SR : SR + G * 2] = per_tok.view(torch.uint8).reshape(N, G * 2)
+    rec[:, RP : RP + G * ROPE * 2] = rope_tiles.to(torch.float16).reshape(N, G * ROPE).view(torch.uint8)
+    return rec
+
+
+def kvarn_mla_dequant(
+    records: torch.Tensor,
+    kv_lora_rank: int,
+    rope_dim: int,
+    bits: int,
+    group: int,
+    out_dtype: torch.dtype = torch.float16,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dequantize packed MLA tile records.
+
+    Args:
+        records: ``[N, REC]`` uint8.
+        kv_lora_rank: latent dimension R.
+        rope_dim: qk_rope_head_dim.
+        bits: latent bit-width (4).
+        group: tile size.
+
+    Returns:
+        latent ``[N, G, R]`` (ROTATED frame) and rope ``[N, G, ROPE]``.
+    """
+    N, REC = records.shape
+    NB, SC, ZP, SR, RP, REC_CHK, _ = kvarn_mla_tile_layout(kv_lora_rank, rope_dim, group, bits)
+    assert REC_CHK == REC, f"record size {REC} != layout {REC_CHK}"
+    G, R = group, kv_lora_rank
+
+    packed = records[:, :NB].reshape(N, G, R // 2)
+    lo = packed & 0xF
+    hi = (packed >> 4) & 0xF
+    q = torch.empty(N, G, R, dtype=torch.float32, device=records.device)
+    q[:, :, 0::2] = lo.float()
+    q[:, :, 1::2] = hi.float()
+
+    scale = records[:, SC : SC + R * 2].view(torch.float16).float()  # [N, R]
+    zp = records[:, ZP : ZP + R * 2].view(torch.float16).float()  # [N, R]
+    s_row = records[:, SR : SR + G * 2].view(torch.float16).float()  # [N, G]
+
+    latent = (q * scale.unsqueeze(1) + zp.unsqueeze(1)) * s_row.unsqueeze(-1)
+    rope = records[:, RP : RP + G * rope_dim * 2].view(torch.float16).reshape(N, G, rope_dim)
+    return latent.to(out_dtype), rope.to(out_dtype)
