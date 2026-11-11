@@ -451,16 +451,13 @@ def validate_kvarn(vllm_config) -> None:
 
     if not vllm_config.model_config.enforce_eager:
         if is_mla_dtype:
-            # The SFA path declares AttentionCGSupport.NEVER, which disables
-            # full ACL-graph capture while leaving piecewise torch.compile
-            # active (attention is an opaque op and runs eagerly inside it).
-            # So compilation mode can stay on; only full graphs are blocked.
+            # The SFA path declares AttentionCGSupport.UNIFORM_BATCH with
+            # graph-stable persistent plan buffers, so full graph capture is
+            # supported; piecewise compilation also stays available.
             from vllm.logger import logger as _logger
 
             _logger.info(
-                "KVarN MLA on Ascend: full graph capture is not supported; "
-                "cudagraph mode is downgraded to NONE by the backend. "
-                "Piecewise compilation stays available."
+                "KVarN MLA on Ascend: graph capture supported (UNIFORM_BATCH)."
             )
         else:
             vllm_config.model_config.enforce_eager = True

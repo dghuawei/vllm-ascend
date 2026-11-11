@@ -123,6 +123,16 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Default 32768 (~128 MB for 8 KV heads x 128 head dim, K+V).
     # This configuration is not sensitive.
     "KVARN_MAT_ROWS": lambda: int(os.getenv("KVARN_MAT_ROWS") or 32768),
+    # KVarN MLA (SFA models): cap on the materialize capacity in packed
+    # records per layer per step (default derives from max_model_len and
+    # max_num_seqs). Set to bound eager/graph padding work for serving
+    # configs with shorter effective contexts.
+    # This configuration is not sensitive.
+    "KVARN_MLA_WS_BLOCKS": lambda: int(os.getenv("KVARN_MLA_WS_BLOCKS") or 0),
+    # KVarN MLA: set to 1 to disable the decode topk-remap path (debug;
+    # decode falls back to the full block materialize).
+    # This configuration is not sensitive.
+    "KVARN_DISABLE_REMAP": lambda: bool(int(os.getenv("KVARN_DISABLE_REMAP") or 0)),
 }
 
 # end-env-vars-definition

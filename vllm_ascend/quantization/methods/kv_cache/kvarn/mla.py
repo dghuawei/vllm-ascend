@@ -159,13 +159,16 @@ def kvarn_mla_dequant(
     packed = records[:, :NB].reshape(N, G, R // 2)
     lo = packed & 0xF
     hi = (packed >> 4) & 0xF
-    q = torch.empty(N, G, R, dtype=torch.float32, device=records.device)
-    q[:, :, 0::2] = lo.float()
-    q[:, :, 1::2] = hi.float()
+    # fp16 intermediates: codes (0..15) and the fp16 record scales are exact
+    # in fp16, and this halves the dominant [N, G, R] memory traffic vs fp32
+    # (this path is the per-layer materialize hot spot).
+    q = torch.empty(N, G, R, dtype=torch.float16, device=records.device)
+    q[:, :, 0::2] = lo
+    q[:, :, 1::2] = hi
 
-    scale = records[:, SC : SC + R * 2].view(torch.float16).float()  # [N, R]
-    zp = records[:, ZP : ZP + R * 2].view(torch.float16).float()  # [N, R]
-    s_row = records[:, SR : SR + G * 2].view(torch.float16).float()  # [N, G]
+    scale = records[:, SC : SC + R * 2].view(torch.float16)  # [N, R]
+    zp = records[:, ZP : ZP + R * 2].view(torch.float16)  # [N, R]
+    s_row = records[:, SR : SR + G * 2].view(torch.float16)  # [N, G]
 
     latent = (q * scale.unsqueeze(1) + zp.unsqueeze(1)) * s_row.unsqueeze(-1)
     rope = records[:, RP : RP + G * rope_dim * 2].view(torch.float16).reshape(N, G, rope_dim)
