@@ -8,13 +8,16 @@ and ``_kvarn_batched_flush``). One record per (block) covers ``group``
 tokens of the shared MLA latent (``kv_lora_rank`` dims) plus the fp16 rope
 part, which is never quantized:
 
-    | packed latent int4 (token-major) | scale[R] fp16 | zp[R] fp16 |
-    | s_row[G] fp16 | rope [G, ROPE] fp16 |
+| packed latent int4 (token-major) | scale[R] fp16 | zp[R] fp16 |
+| s_row[G] fp16 | rope [G, ROPE] fp16 |
 
 The latent is stored Hadamard-rotated; scale/zp are per-channel with the
 per-channel Sinkhorn scale absorbed, s_row is the per-token Sinkhorn scale.
-Reconstruction:
-``lat[t, c] = (q4[t, c] * scale[c] + zp[c]) * s_row[t]`` (rotated frame).
+Nibbles are SIGNED int4 (q - 8) in interleaved channel order: byte i of
+token t packs channel 2i (low nibble) and channel 2i+1 (high nibble), so a
+native vconv_s42f16 unpack yields channels in memory order. The +8 offset
+is absorbed into zp. Reconstruction:
+``lat[t, c] = (qs4[t, c] * scale[c] + zp[c]) * s_row[t]`` (rotated frame).
 """
 
 from __future__ import annotations
@@ -115,12 +118,17 @@ def kvarn_mla_flush(
     q = torch.clamp(torch.round((balanced - lo) / scale), 0, qmax).to(torch.uint8)
 
     scale_abs = (scale * s_row).squeeze(2).to(torch.float16)  # [N, R]
-    zp_abs = (lo * s_row).squeeze(2).to(torch.float16)  # [N, R]
+    # Signed-int4 storage (qs = q - 8): absorb the +8 into zp so the
+    # dequant stays a single FMA per channel.
+    zp_abs = ((lo + 8 * scale) * s_row).squeeze(2).to(torch.float16)  # [N, R]
     per_tok = s_col.squeeze(1).to(torch.float16)  # [N, G]
 
-    # Token-major nibble pack: low nibble = even channel, high = odd.
-    qT = q.transpose(1, 2).contiguous()  # [N, G, R]
-    packed = qT[:, :, 0::2] | (qT[:, :, 1::2] << 4)  # [N, G, R//2]
+    # Token-major nibble pack, interleaved channel order: byte i of token
+    # t holds channel 2i (low nibble) and channel 2i+1 (high nibble) —
+    # the order a native int4->fp16 vconv unpack produces.
+    qs = q.to(torch.int16) - 8  # [N, R, G] signed nibbles
+    qT = qs.transpose(1, 2).contiguous()  # [N, G, R]
+    packed = (qT[:, :, 0::2] & 0xF) | ((qT[:, :, 1::2] & 0xF) << 4)  # [N, G, R//2]
 
     rec = torch.empty(N, REC, dtype=torch.uint8, device=latent_tiles.device)
     rec[:, :NB] = packed.reshape(N, NB)
@@ -159,7 +167,10 @@ def kvarn_mla_dequant(
     packed = records[:, :NB].reshape(N, G, R // 2)
     lo = packed & 0xF
     hi = (packed >> 4) & 0xF
-    # fp16 intermediates: codes (0..15) and the fp16 record scales are exact
+    # Signed-int4 nibbles: values >= 8 wrap to negative (q - 8 encoding).
+    lo = lo - 16 * (lo > 7)
+    hi = hi - 16 * (hi > 7)
+    # fp16 intermediates: codes (-8..7) and the fp16 record scales are exact
     # in fp16, and this halves the dominant [N, G, R] memory traffic vs fp32
     # (this path is the per-layer materialize hot spot).
     q = torch.empty(N, G, R, dtype=torch.float16, device=records.device)

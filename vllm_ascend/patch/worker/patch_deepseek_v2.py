@@ -411,7 +411,11 @@ def _patched_forward(
     if not pp_group.is_last_rank:
         pp_output = IntermediateTensors({"hidden_states": hidden_states, "residual": residual})
         if self._use_upstream_aux_relay:
-            pp_output.tensors.update(self.pack_local_aux_hidden_states(aux_hidden_states))
+            # NOTE: no dict.update() here — the vLLM dynamo bytecode hook
+            # rejects any "update" name in traced code when cudagraphs are
+            # enabled, and this (PP>1-only) branch's names leak into the
+            # transformed co_names even when untraced. `|=` is hook-safe.
+            pp_output.tensors |= self.pack_local_aux_hidden_states(aux_hidden_states)
         else:
             pp_transport.add_pp_transport_tensors(
                 pp_output,

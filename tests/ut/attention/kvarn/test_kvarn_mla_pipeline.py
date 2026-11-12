@@ -87,6 +87,7 @@ class _MiniLayer:
         self._scratch_slot = persist.scratch_pool_row // G
         AscendKVarNSFABackend.workspace(ws_rows, R, ROPE, persist.pool_src.device)
         self._ws_rows = ws_rows
+        self._init_topk_remap_buffers(persist.pool_src.device)
 
 
 class _CAM:
@@ -208,8 +209,13 @@ class TestKVarNMLAPipeline:
 
         AscendKVarNSFABackend._impls.append(layer)
         builder = _Builder()
-        builder._kvarn_step(_CAM([[0]], [4], [4], [0, 1, 2, 3]))
+        plan = builder._kvarn_step(_CAM([[0]], [4], [4], [0, 1, 2, 3]))
         layer.bind_persistent(builder.persist, builder.persist.qblk_cap * G + G)
+
+        # The builder's host-side write plan must match the in-layer chain:
+        # tokens 0..3 of block 0 -> live slot rows.
+        assert plan.write_len == 4
+        assert plan.write_flat[:4].tolist() == [0, 1, 2, 3]
 
         # Simulate the branch-free write with a padded slot mapping (-1 rows).
         sm = torch.tensor([0, 1, -1, 2, -1], dtype=torch.int64, device=device)
@@ -312,3 +318,138 @@ class TestKVarNTopkRemap:
 def _noop_persist(builder, device):
     builder._preallocate()
     return builder.persist
+
+
+@pytest.mark.skipif(not (hasattr(torch, "npu") and torch.npu.is_available()), reason="requires NPU")
+class TestKVarNGatherDequantKernel:
+    """The fused AscendC gather-dequant must reproduce the PyTorch remap
+    gather bit-exactly (same layout, same fp16 arithmetic, same RN casts)."""
+
+    def test_kernel_matches_pytorch(self):
+        from vllm_ascend.quantization.methods.kv_cache.kvarn.mla import (
+            kvarn_mla_flush,
+        )
+
+        torch.manual_seed(5)
+        device = torch.device("npu")
+        AscendKVarNSFABackend._impls.clear()
+        AscendKVarNSFABackend._ws.clear()
+        vc = _FakeVllmConfig()
+        layer = _MiniLayer(device, vc)
+        layer._ensure_pool(device)
+        layer._cache = torch.zeros(8, G, 1, 402, dtype=torch.uint8, device=device)
+
+        class _Builder(AscendKVarNSFAMetadataBuilder):
+            def __init__(self):
+                AscendKVarNSFAMetadataBuilder.__init__(self, None, ["l0"], vc, device)
+
+        AscendKVarNSFABackend._impls.append(layer)
+        builder = _Builder()
+        builder._preallocate()
+        layer.bind_persistent(builder.persist, builder.qblk_cap * G + G)
+
+        # block 0 -> packed record (flush), block 1 -> live pool slot
+        lat_rot = torch.randn(G, R, device=device, dtype=torch.float16)
+        rope = torch.randn(G, ROPE, device=device, dtype=torch.float16)
+        rec = kvarn_mla_flush(lat_rot.unsqueeze(0), rope.unsqueeze(0), bits=4, sinkhorn_iters=8)
+        layer._cache.view(-1, layer._rec)[0] = rec[0]
+        builder._kvarn_step(_CAM([[0]], [1], [1], [0]))
+        builder.shared.block_to_slot[0] = -1
+        slot_b1 = builder.shared.alloc_slot()
+        builder.shared.slot_block[slot_b1] = 1
+        builder.shared.block_to_slot[1] = slot_b1
+        layer._b2s_t[: builder.shared.capacity] = builder.shared.block_to_slot.to(device)
+        layer._lat_pool[slot_b1] = lat_rot
+        layer._rope_pool[slot_b1] = rope
+
+        topk = min(layer._kvarn_topk(), G * 2)
+        sel = torch.randperm(G * 2, device=device)[:topk].to(torch.int32)
+        ti = sel.view(1, 1, topk).to(device)
+        real_bt = torch.tensor([[0, 1, 2]], dtype=torch.int32, device=device)
+
+        # PyTorch reference: gather + scatter into a fresh ws pair.
+        lat_sel, rope_sel = layer._topk_remap_gather(ti, real_bt, 1)
+        pad = layer._remap_pad
+        dst = layer._remap_dst[:topk]
+        lat_ws_ref = torch.full((pad, R), float("nan"), dtype=torch.bfloat16, device=device)
+        rope_ws_ref = torch.full((pad, ROPE), float("nan"), dtype=torch.bfloat16, device=device)
+        lat_ws_ref[dst] = lat_sel
+        rope_ws_ref[dst] = rope_sel
+
+        # Fused kernel path (record rows) + the production pool overlay.
+        import vllm_ascend.vllm_ascend_C  # noqa: F401  (registers torch.ops._C_ascend)
+
+        op = getattr(torch.ops._C_ascend, "kvarn_gather_dequant", None)
+        if op is None:
+            pytest.skip("kvarn_gather_dequant custom op not built")
+        lat_ws = torch.zeros(pad, R, dtype=torch.bfloat16, device=device)
+        rope_ws = torch.zeros(pad, ROPE, dtype=torch.bfloat16, device=device)
+        max_t = real_bt.shape[1] * G - 1
+        t = ti.reshape(-1).to(torch.int64).clamp(0, max_t)
+        req = layer._remap_req[:topk]
+        blk = real_bt[req, t // G]
+        slot = layer._b2s_t[blk]
+        from_pool = slot >= 0
+        slot_s = torch.where(from_pool, slot, torch.full_like(slot, layer._scratch_slot))
+        pos_s = torch.where(from_pool, t % G, torch.zeros_like(t))
+        pool_lat = layer._lat_pool[slot_s, pos_s].to(torch.bfloat16)
+        pool_rope = layer._rope_pool[slot_s, pos_s].to(torch.bfloat16)
+        try:
+            op(
+                layer._cache.view(-1, layer._rec),
+                ti.reshape(-1),
+                real_bt,
+                layer._b2s_t,
+                layer._lat_pool,
+                layer._rope_pool,
+                dst,
+                lat_ws,
+                rope_ws,
+                layer._scratch_slot,
+                topk,
+                max_t,
+            )
+            sel = from_pool.unsqueeze(-1)
+            lat_ws[dst] = torch.where(sel, pool_lat, lat_ws[dst])
+            rope_ws[dst] = torch.where(sel, pool_rope, rope_ws[dst])
+            torch.npu.synchronize()
+        except RuntimeError as e:
+            if "tiling function does not exist" in str(e):
+                pytest.skip("CANN registry snapshotted before the custom-op env was set (pytest plugin init order)")
+            raise
+
+        assert torch.equal(lat_ws[dst], lat_ws_ref[dst]), "latent rows must be bit-exact"
+        assert torch.equal(rope_ws[dst], rope_ws_ref[dst]), "rope rows must be bit-exact"
+
+
+class TestKVarNHadamardAbsorption:
+    """Weight absorption must be an exact algebraic refactor.
+
+    The KVarN cache stores Hadamard-rotated latents; the impl bakes H into
+    W_UK_T (query side) and W_UV (value side) instead of rotating per step.
+    """
+
+    def test_hadamard_involution(self):
+        H = kvarn_hadamard(R, torch.device("cpu"))
+        eye = torch.eye(R, dtype=torch.float32)
+        assert torch.allclose((H @ H).float(), eye, atol=1e-3), "H must be self-inverse"
+
+    def test_absorption_algebra(self):
+        import math
+
+        torch.manual_seed(4)
+        N, P, V, T = 4, R, 128, 3
+        H = kvarn_hadamard(R, torch.device("cpu")).float()
+        W_UK_T = torch.randn(N, P, R) / math.sqrt(P)
+        W_UV = torch.randn(N, R, V) / math.sqrt(R)
+        q = torch.randn(N, T, P)  # per-head: [heads, tokens, P]
+        out_rot = torch.randn(N, T, R)
+
+        # The exact transforms _absorb_hadamard_weights applies.
+        W_UK_T_abs = W_UK_T @ H
+        W_UV_abs = torch.einsum("rc,ncl->nrl", H, W_UV)
+
+        # Query side: q @ (W_UK_T @ H) == (q @ W_UK_T) @ H
+        assert torch.allclose(q @ W_UK_T_abs, (q @ W_UK_T) @ H, atol=1e-4, rtol=1e-4)
+        # Value side: out_rot @ (H @ W_UV) == (out_rot @ H) @ W_UV
+        assert torch.allclose(out_rot @ W_UV_abs, (out_rot @ H) @ W_UV, atol=1e-4, rtol=1e-4)

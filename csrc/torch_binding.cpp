@@ -1298,6 +1298,48 @@ void transpose_kv_cache_by_block(
     }
 }
 
+void kvarn_gather_dequant(
+    const at::Tensor& cache,
+    const at::Tensor& topkIndices,
+    const at::Tensor& realBt,
+    const at::Tensor& b2s,
+    const at::Tensor& latPool,
+    const at::Tensor& ropePool,
+    const at::Tensor& dst,
+    at::Tensor latWs,
+    at::Tensor ropeWs,
+    int64_t scratchSlot,
+    int64_t topk,
+    int64_t maxT)
+{
+    TORCH_CHECK(cache.dim() == 2 && cache.scalar_type() == at::kByte && cache.is_contiguous(),
+                "cache must be a contiguous 2D uint8 tensor [blocks, recBytes]");
+    TORCH_CHECK(topkIndices.is_contiguous() && topkIndices.scalar_type() == at::kInt,
+                "topkIndices must be a contiguous int32 tensor");
+    TORCH_CHECK(realBt.dim() == 2 && realBt.is_contiguous() && realBt.scalar_type() == at::kInt,
+                "realBt must be a contiguous 2D int32 tensor");
+    TORCH_CHECK(b2s.is_contiguous() && b2s.scalar_type() == at::kLong,
+                "b2s must be a contiguous int64 tensor");
+    TORCH_CHECK(latPool.dim() == 3 && latPool.is_contiguous() && latPool.scalar_type() == at::kHalf,
+                "latPool must be a contiguous 3D fp16 tensor [slots, group, r]");
+    TORCH_CHECK(ropePool.dim() == 3 && ropePool.is_contiguous() && ropePool.scalar_type() == at::kHalf,
+                "ropePool must be a contiguous 3D fp16 tensor [slots, group, ropeDim]");
+    TORCH_CHECK(dst.is_contiguous() && dst.scalar_type() == at::kLong && dst.numel() == topkIndices.numel(),
+                "dst must be a contiguous int64 tensor matching topkIndices numel");
+    TORCH_CHECK(latWs.is_contiguous() && latWs.scalar_type() == at::kBFloat16,
+                "latWs must be a contiguous bf16 tensor");
+    TORCH_CHECK(ropeWs.is_contiguous() && ropeWs.scalar_type() == at::kBFloat16,
+                "ropeWs must be a contiguous bf16 tensor");
+    TORCH_CHECK(topk > 0 && topkIndices.numel() % topk == 0,
+                "topkIndices numel must be a multiple of topk");
+    const int64_t numSel = topkIndices.numel();
+    if (numSel == 0) {
+        return;
+    }
+    EXEC_NPU_CMD(aclnnKvarnGatherDequant, cache, topkIndices, realBt, b2s, latPool, ropePool,
+                 dst, latWs, ropeWs, scratchSlot, topk, maxT);
+}
+
 void npu_scatter_pa_kv_cache(
     const at::Tensor& key,
     const at::Tensor& value,
@@ -4371,5 +4413,14 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_fused_sparse_attention_overlap", torch::kPrivateUse1,
              &vllm_ascend::npu_fused_sparse_attention_overlap);
+
+    ops.def(
+        "kvarn_gather_dequant("
+        "Tensor cache, Tensor topk_indices, Tensor real_bt, Tensor b2s, "
+        "Tensor lat_pool, Tensor rope_pool, Tensor dst, "
+        "Tensor(a!) lat_ws, Tensor(b!) rope_ws, "
+        "int scratch_slot, int topk, int max_t) -> ()"
+    );
+    ops.impl("kvarn_gather_dequant", torch::kPrivateUse1, &vllm_ascend::kvarn_gather_dequant);
 }
 #endif

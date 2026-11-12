@@ -33,6 +33,7 @@ from dataclasses import dataclass
 import torch
 import torch_npu
 from vllm.config import get_current_vllm_config_or_none
+from vllm.model_executor.utils import replace_parameter
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
 
 from vllm_ascend.attention.kvarn_v1 import _KVarNSharedState
@@ -49,6 +50,7 @@ from vllm_ascend.quantization.methods.kv_cache.kvarn.mla import (
     kvarn_mla_flush,
     kvarn_mla_tile_layout,
 )
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, maybe_trans_nz
 
 
 def is_kvarn_mla(vllm_config) -> bool:
@@ -73,6 +75,11 @@ class _KVarNSFAPlan:
     ws_block_table: torch.Tensor  # [max_reqs, max_blocks] int32 synthetic table
     ws_blocks: int
     ws_rows: int
+    # Write plan: flat [slot*G + pos] pool rows for this step's tokens,
+    # computed once host-side (identical for every layer) so exec_kv
+    # scatters without re-deriving the index chain per layer.
+    write_flat: torch.Tensor | None = None
+    write_len: int = 0
     n_pool: int = 0
     n_quant: int = 0
     num_reqs: int = 0
@@ -91,7 +98,9 @@ class _KVarNSFAPersistent:
     observe updated plans without any Python running.
     """
 
-    def __init__(self, device, pool_slots: int, qblk_cap: int, max_reqs: int, max_bt_blocks: int, group: int):
+    def __init__(
+        self, device, pool_slots: int, qblk_cap: int, max_reqs: int, max_bt_blocks: int, group: int, max_tokens: int
+    ):
         G = group
         self.pool_cap = pool_slots * G  # pool rows incl. scratch slot
         self.qblk_cap = qblk_cap
@@ -107,6 +116,7 @@ class _KVarNSFAPersistent:
         self.quant_blocks = torch.zeros(qblk_cap, dtype=torch.int64, device=device)
         self.quant_dst = torch.zeros(qblk_cap * G, dtype=torch.int64, device=device)
         self.ws_block_table = torch.zeros(max_reqs, max_bt_blocks, dtype=torch.int32, device=device)
+        self.write_flat = torch.zeros(max_tokens, dtype=torch.int64, device=device)
 
         # Host staging mirrors (pinned for cheap H2D copy_).
         self.h_pool_src = torch.zeros(self.pool_cap, dtype=torch.int64, pin_memory=True)
@@ -114,6 +124,7 @@ class _KVarNSFAPersistent:
         self.h_quant_blocks = torch.zeros(qblk_cap, dtype=torch.int64, pin_memory=True)
         self.h_quant_dst = torch.zeros(qblk_cap * G, dtype=torch.int64, pin_memory=True)
         self.h_ws_bt = torch.zeros(max_reqs, max_bt_blocks, dtype=torch.int32, pin_memory=True)
+        self.h_write_flat = torch.zeros(max_tokens, dtype=torch.int64, pin_memory=True)
 
     def fill_scratch(self, G: int) -> None:
         """Point every padded entry at the scratch targets."""
@@ -123,12 +134,14 @@ class _KVarNSFAPersistent:
         for j in range(G):
             self.h_quant_dst[j::G] = self.scratch_ws_block * G + j
 
-    def sync(self) -> None:
+    def sync(self, write_len: int = 0) -> None:
         self.pool_src.copy_(self.h_pool_src, non_blocking=True)
         self.pool_dst.copy_(self.h_pool_dst, non_blocking=True)
         self.quant_blocks.copy_(self.h_quant_blocks, non_blocking=True)
         self.quant_dst.copy_(self.h_quant_dst, non_blocking=True)
         self.ws_block_table.copy_(self.h_ws_bt, non_blocking=True)
+        if write_len:
+            self.write_flat[:write_len].copy_(self.h_write_flat[:write_len], non_blocking=True)
 
 
 class AscendKVarNSFABackend(AscendSFABackend):
@@ -226,8 +239,16 @@ class AscendKVarNSFAMetadataBuilder(AttentionMetadataBuilder):
         """Create persistent buffers, pools and workspace before any forward."""
         if self.persist is not None:
             return
+        sched = self.vllm_config.scheduler_config
+        max_tokens = max(int(sched.max_num_batched_tokens), int(sched.max_num_seqs))
         self.persist = _KVarNSFAPersistent(
-            self.device, self.pool_slots_cap, self.qblk_cap, self.max_reqs, self.max_bt_blocks, self.group
+            self.device,
+            self.pool_slots_cap,
+            self.qblk_cap,
+            self.max_reqs,
+            self.max_bt_blocks,
+            self.group,
+            max_tokens,
         )
         G = self.group
         ws_rows = (self.qblk_cap + 1) * G  # + scratch block
@@ -332,6 +353,20 @@ class AscendKVarNSFAMetadataBuilder(AttentionMetadataBuilder):
         for sm in valid_sm:
             self.shared.slot_fill[int(self.shared.block_to_slot[sm // G])] += 1
 
+        # 4b) write plan: flat pool rows for this step's tokens. The chain is
+        # identical for every layer, so compute it once host-side (the CPU
+        # slot_mapping is already in hand) and let exec_kv scatter directly.
+        write_len = int(slot_mapping.numel())
+        assert write_len <= p.write_flat.numel(), f"kvarn_sfa write plan overflow: {write_len}/{p.write_flat.numel()}"
+        bad_w = slot_mapping < 0
+        smc_w = torch.where(bad_w, torch.zeros_like(slot_mapping), slot_mapping)
+        blk_w = smc_w // G
+        slot_w = self.shared.block_to_slot[blk_w]  # CPU gather (host tensor)
+        bad_w = bad_w | (slot_w < 0)
+        slot_w = torch.where(bad_w, torch.full_like(slot_w, p.scratch_pool_row // G), slot_w)
+        pos_w = torch.where(bad_w, torch.zeros_like(smc_w), smc_w % G)
+        p.h_write_flat[:write_len] = slot_w * G + pos_w
+
         # 5) materialize plan into the persistent host staging buffers.
         # Workspace rows advance at BLOCK granularity (the paged view the
         # sparse op consumes requires full G-row blocks per request block).
@@ -379,7 +414,7 @@ class AscendKVarNSFAMetadataBuilder(AttentionMetadataBuilder):
         assert n_pool <= p.pool_cap and n_quant <= p.qblk_cap, (
             f"kvarn_sfa plan overflow: pool {n_pool}/{p.pool_cap}, quant {n_quant}/{p.qblk_cap}"
         )
-        p.sync()
+        p.sync(write_len)
 
         return _KVarNSFAPlan(
             pool_src_rows=p.pool_src,
@@ -392,6 +427,8 @@ class AscendKVarNSFAMetadataBuilder(AttentionMetadataBuilder):
             ws_block_table=p.ws_block_table[:num_reqs],
             ws_blocks=(total_rows + G - 1) // G,
             ws_rows=total_rows,
+            write_flat=p.write_flat,
+            write_len=write_len,
             n_pool=n_pool,
             n_quant=n_quant,
             num_reqs=num_reqs,
@@ -446,6 +483,8 @@ class AscendKVarNSFAImpl(AscendSFAImpl):
         workspace rows (pad = ceil(topk/16)*16); the remapped sparse
         indices (0..topk) and the compact block table are then constant,
         so the whole decode materialize is fixed-shape and graph-stable.
+        The request/dst/arange index tensors are constants too — built
+        here once instead of per layer per step.
         """
         topk = self._kvarn_topk()
         max_b = self._kvarn_max_reqs()
@@ -461,6 +500,13 @@ class AscendKVarNSFAImpl(AscendSFAImpl):
             max_b, blocks_per_req
         )
         self._remap_lens = torch.full((max_b,), topk, dtype=torch.int32, device=device)
+        # [max_b * topk] constants: request id per selected token, compact
+        # ws destination row, and the flat gather arange.
+        self._remap_req = torch.arange(max_b, device=device).repeat_interleave(topk)
+        self._remap_dst = (
+            torch.arange(max_b, device=device).unsqueeze(1) * pad + torch.arange(topk, device=device)
+        ).view(-1)
+        self._remap_ar = torch.arange(max_b * topk, device=device)
 
     def _kvarn_topk(self) -> int:
         cfg = self.vllm_config
@@ -488,6 +534,36 @@ class AscendKVarNSFAImpl(AscendSFAImpl):
         from vllm_ascend.attention.utils import PreprocessType
 
         return PreprocessType.NATIVE
+
+    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+        super().process_weights_after_loading(act_dtype)
+        self._absorb_hadamard_weights(act_dtype)
+
+    def _absorb_hadamard_weights(self, act_dtype: torch.dtype) -> None:
+        """Fold the per-step Hadamard query rotation into W_UK_T / W_UV.
+
+        The cache stores ROTATED latents. Instead of rotating the absorbed
+        query every step (einsum with H) and un-rotating the attention
+        output, bake H into the projections once at load time:
+
+            ql_nope_rot = q_nope @ (W_UK_T @ H)   (was (q_nope @ W_UK_T) @ H)
+            out         = out_rot @ (H @ W_UV)    (was (out_rot @ H) @ W_UV)
+
+        Exact by matmul associativity; removes one cast + two einsums per
+        layer per step. W_UK_T may be NZ-fractal from the NATIVE prep, so
+        de-fractal -> absorb -> re-apply the NZ policy.
+        """
+        R = self.kv_lora_rank
+        H = kvarn_hadamard(R, self.W_UV.device).to(act_dtype)  # [R, R]
+        wuv = self.W_UV.data
+        assert wuv.dtype == act_dtype, f"W_UV dtype {wuv.dtype} != {act_dtype}"
+        wuv_abs = torch.einsum("rc,ncl->nrl", H, wuv).contiguous()
+        replace_parameter(self, "W_UV", wuv_abs, prefer_copy=True)
+        wuk = self.W_UK_T.data
+        assert wuk.dtype == act_dtype, f"W_UK_T dtype {wuk.dtype} != {act_dtype}"
+        wuk = torch_npu.npu_format_cast(wuk, ACL_FORMAT_FRACTAL_ND)  # no-op when already ND
+        wuk_abs = maybe_trans_nz((wuk @ H).contiguous())
+        replace_parameter(self, "W_UK_T", wuk_abs, prefer_copy=True)
 
     def _store_parallel_kv(
         self,
@@ -533,19 +609,28 @@ class AscendKVarNSFAImpl(AscendSFAImpl):
         k_nope = k_nope.reshape(T, R)
         H = kvarn_hadamard(R, kv_no_split.device)
         lat_rot = torch.einsum("tr,rc->tc", k_nope.to(torch.float16), H)  # [T, R] fp16
-        # Masked full-size scatter: invalid/unassigned rows land in the
-        # scratch pool slot (never read back) instead of boolean indexing,
-        # keeping the op shape-stable for graph capture.
-        sm = slots.reshape(-1).to(torch.int64)
-        bad = sm < 0
-        smc = torch.where(bad, torch.zeros_like(sm), sm)
-        slot = self._b2s_t[smc // G]
-        pos = smc % G
-        bad = bad | (slot < 0)
-        slot = torch.where(bad, torch.full_like(slot, self._scratch_slot), slot)
-        pos = torch.where(bad, torch.zeros_like(pos), pos)
-        self._lat_pool[slot, pos] = lat_rot
-        self._rope_pool[slot, pos] = k_rope.to(torch.float16)
+        # Flat pool rows for this step's tokens. The builder precomputes
+        # them once (identical for every layer); the identity check keeps
+        # CP-sharded slot mappings on the safe in-layer fallback.
+        plan = getattr(attn_metadata, "kvarn_plan", None)
+        write_flat = getattr(plan, "write_flat", None) if plan is not None else None
+        if write_flat is not None and slots is attn_metadata.slot_mapping and plan.write_len >= T:
+            flat = write_flat[:T]
+        else:
+            # Masked full-size scatter: invalid/unassigned rows land in the
+            # scratch pool slot (never read back) instead of boolean indexing,
+            # keeping the op shape-stable for graph capture.
+            sm = slots.reshape(-1).to(torch.int64)
+            bad = sm < 0
+            smc = torch.where(bad, torch.zeros_like(sm), sm)
+            slot = self._b2s_t[smc // G]
+            pos = smc % G
+            bad = bad | (slot < 0)
+            slot = torch.where(bad, torch.full_like(slot, self._scratch_slot), slot)
+            pos = torch.where(bad, torch.zeros_like(pos), pos)
+            flat = slot * G + pos
+        self._lat_pool.view(-1, R)[flat] = lat_rot
+        self._rope_pool.view(-1, ROPE)[flat] = k_rope.to(torch.float16)
         return None, None
 
     def flush_tiles(self, slots: list[int], blocks: list[int]) -> None:
@@ -626,7 +711,7 @@ class AscendKVarNSFAImpl(AscendSFAImpl):
         # [B, 1, topk] -> flat [S]; clamp guards padded/dummy requests whose
         # selections may exceed the real block-table width.
         t = topk_indices.reshape(-1).to(torch.int64).clamp(0, max_t)  # [S]
-        req = torch.arange(num_reqs, device=device).repeat_interleave(topk)  # [S]
+        req = self._remap_req[:S]  # [S] constant
         blk = real_bt[req, t // G]  # [S] physical block
         pos = t % G  # [S]
         slot = self._b2s_t[blk]  # [S]; <0 -> record
@@ -641,10 +726,13 @@ class AscendKVarNSFAImpl(AscendSFAImpl):
         # record source rows (per-token nibble gather)
         rec = self._cache.view(-1, self._rec)  # [num_blocks, REC]
         rec_rows = rec[blk]  # [S, REC] uint8
-        ar_s = torch.arange(S, device=device)
+        ar_s = self._remap_ar[:S]  # [S] constant
         packed_g = rec_rows[:, : G * NB].view(S, G, NB)[ar_s, pos]  # [S, NB]
         lo = packed_g & 0xF
         hi = (packed_g >> 4) & 0xF
+        # Signed-int4 nibbles (q - 8 encoding): >= 8 wraps negative.
+        lo = lo - 16 * (lo > 7)
+        hi = hi - 16 * (hi > 7)
         q16 = torch.empty(S, R, dtype=torch.float16, device=device)
         q16[:, 0::2] = lo
         q16[:, 1::2] = hi
@@ -674,22 +762,21 @@ class AscendKVarNSFAImpl(AscendSFAImpl):
         device = ql_nope.device
         topk = self._kvarn_topk()
         R, ROPE = (self.kv_lora_rank, self.qk_rope_head_dim)
-        H = kvarn_hadamard(R, device)
-        H_bf = H.to(torch.bfloat16)
 
-        topk = self._kvarn_topk()
-        pad = self._remap_pad
-        lat_sel, rope_sel = self._topk_remap_gather(topk_indices, attn_metadata.block_table, num_reqs)
         lat_ws, rope_ws = AscendKVarNSFABackend.workspace(self._ws_rows, R, ROPE, device)
-        req = torch.arange(num_reqs, device=device).repeat_interleave(topk)
-        dst = req * pad + torch.arange(topk, device=device).repeat(num_reqs)
-        lat_ws[dst] = lat_sel
-        rope_ws[dst] = rope_sel
+        dst = self._remap_dst[: num_reqs * topk]
+        if self._try_gather_dequant_kernel(topk_indices, attn_metadata.block_table, dst, lat_ws, rope_ws, num_reqs):
+            pass  # kernel wrote the compact rows in place
+        else:
+            lat_sel, rope_sel = self._topk_remap_gather(topk_indices, attn_metadata.block_table, num_reqs)
+            lat_ws[dst] = lat_sel
+            rope_ws[dst] = rope_sel
 
         lat_paged = lat_ws.view(-1, self._remap_bs, 1, R)
         rope_paged = rope_ws.view(-1, self._remap_bs, 1, ROPE)
 
-        q_rot = torch.einsum("thr,rc->thc", ql_nope, H_bf).contiguous()
+        # ql_nope is already in the rotated frame (H is baked into W_UK_T).
+        q_rot = ql_nope if ql_nope.is_contiguous() else ql_nope.contiguous()
         out = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             q_rot,
@@ -703,7 +790,58 @@ class AscendKVarNSFAImpl(AscendSFAImpl):
             sparse_mode=3,
             **kw,
         )
-        return torch.einsum("thr,rc->thc", out, H_bf)
+        # W_UV carries the inverse rotation: return the rotated output as-is.
+        return out
+
+    def _try_gather_dequant_kernel(self, topk_indices, real_bt, dst, lat_ws, rope_ws, num_reqs) -> bool:
+        """One fused AscendC op for the whole remap gather+dequant+scatter.
+
+        Returns False (caller falls back to the PyTorch path) when the
+        custom-op package lacks the kernel or KVARN_ASCENDC=0.
+        """
+        from vllm_ascend import envs as _envs
+
+        if not _envs.KVARN_ASCENDC:
+            return False
+        op = getattr(torch.ops._C_ascend, "kvarn_gather_dequant", None)
+        if op is None:
+            return False
+        if topk_indices.dtype != torch.int32 or real_bt.dtype != torch.int32:
+            return False
+        G = self._kvarn_group
+        topk = self._kvarn_topk()
+        max_t = real_bt.shape[1] * G - 1
+        S = num_reqs * topk
+        # The kernel writes only record (flushed) rows; pool rows for the
+        # recent unflushed tokens are overlaid here (they are a small
+        # minority of the selection).
+        t = topk_indices.reshape(-1).to(torch.int64).clamp(0, max_t)  # [S]
+        req = self._remap_req[:S]
+        blk = real_bt[req, t // G]
+        slot = self._b2s_t[blk]
+        from_pool = slot >= 0
+        slot_s = torch.where(from_pool, slot, torch.full_like(slot, self._scratch_slot))
+        pos_s = torch.where(from_pool, t % G, torch.zeros_like(t))
+        pool_lat = self._lat_pool[slot_s, pos_s].to(torch.bfloat16)  # [S, R]
+        pool_rope = self._rope_pool[slot_s, pos_s].to(torch.bfloat16)  # [S, ROPE]
+        op(
+            self._cache.view(-1, self._rec),
+            topk_indices.reshape(-1),
+            real_bt,
+            self._b2s_t,
+            self._lat_pool,
+            self._rope_pool,
+            dst,
+            lat_ws,
+            rope_ws,
+            self._scratch_slot,
+            topk,
+            max_t,
+        )
+        sel = from_pool.unsqueeze(-1)
+        lat_ws[dst] = torch.where(sel, pool_lat, lat_ws[dst])
+        rope_ws[dst] = torch.where(sel, pool_rope, rope_ws[dst])
+        return True
 
     def _block_materialize_attention(
         self,
@@ -718,8 +856,6 @@ class AscendKVarNSFAImpl(AscendSFAImpl):
     ):
         device = ql_nope.device
         R, ROPE, G = (self.kv_lora_rank, self.qk_rope_head_dim, self._kvarn_group)
-        H = kvarn_hadamard(R, device)
-        H_bf = H.to(torch.bfloat16)
 
         # Full-capacity workspace (persistent; includes the scratch block).
         lat_ws, rope_ws = AscendKVarNSFABackend.workspace(self._ws_rows, R, ROPE, device)
@@ -755,7 +891,8 @@ class AscendKVarNSFAImpl(AscendSFAImpl):
         lat_paged = lat_ws.view(-1, G, 1, R)
         rope_paged = rope_ws.view(-1, G, 1, ROPE)
 
-        q_rot = torch.einsum("thr,rc->thc", ql_nope, H_bf).contiguous()
+        # ql_nope is already in the rotated frame (H is baked into W_UK_T).
+        q_rot = ql_nope if ql_nope.is_contiguous() else ql_nope.contiguous()
         out = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             q_rot,
@@ -769,4 +906,5 @@ class AscendKVarNSFAImpl(AscendSFAImpl):
             sparse_mode=3,
             **kw,
         )
-        return torch.einsum("thr,rc->thc", out, H_bf)
+        # W_UV carries the inverse rotation: return the rotated output as-is.
+        return out

@@ -1425,7 +1425,11 @@ class AscendSFAImpl(MLAAttentionImpl):
         kv_cache_nope = kv_cache[0]
         extra_kwargs: dict[str, Any] = {}
         if use_c8:
-            extra_kwargs.update(
+            # NOTE: no dict.update() here — the vLLM dynamo bytecode hook
+            # rejects any "update" name in traced code when cudagraphs are
+            # enabled, which breaks VLLM_DISABLE_COMPILE_CACHE=1 (fresh
+            # tracing). A plain dict(...) rebuild is hook-safe and identical.
+            extra_kwargs = dict(
                 ckvkr_repo_mode=1,
                 quant_scale_repo_mode=1,
                 tile_size=self.sfa_qsfa_tile_size,

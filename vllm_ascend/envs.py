@@ -133,6 +133,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     # decode falls back to the full block materialize).
     # This configuration is not sensitive.
     "KVARN_DISABLE_REMAP": lambda: bool(int(os.getenv("KVARN_DISABLE_REMAP") or 0)),
+    # KVarN MLA: set to 0 to disable the fused AscendC gather-dequant kernel
+    # (kvarn_gather_dequant) and use the pure-PyTorch remap gather instead.
+    # Default 1 uses the kernel when the custom-op package provides it.
+    # This configuration is not sensitive.
+    "KVARN_ASCENDC": lambda: bool(int(os.getenv("KVARN_ASCENDC") or 1)),
 }
 
 # end-env-vars-definition
