@@ -43,7 +43,12 @@
 namespace KvarnGatherDequantNs {
 using namespace AscendC;
 
-constexpr uint32_t BUFFER_NUM = 2;
+// NOTE: BUFFER_NUM=1 (no double buffering). With BUFFER_NUM=2 the first
+// recycle of a queue buffer races the MTE2 copy on this part: tokens at
+// offsets 1-3 of a core's range intermittently read not-yet-landed data
+// (all-zero rows). The kernel is launch-latency-bound, not
+// bandwidth-bound, so the lost pipelining is irrelevant.
+constexpr uint32_t BUFFER_NUM = 1;
 
 struct KvarnGatherDequantTilingData {
     uint32_t numSel;
@@ -128,9 +133,10 @@ class KvarnGatherDequantKernel {
         auto latFp32Local = latFp32Buf_.Get<float>();
         auto ropeFp32Local = ropeFp32Buf_.Get<float>();
 
-        // Record tokens only: pool (unflushed) rows are gathered by the
-        // caller — mixing the two queue flows in one kernel deadlocks the
-        // TQue event machinery on this part.
+        // Both record and pool rows flow through the SAME queue objects
+        // (the pool path reuses the half[r]/half[ropeDim] staging queues).
+        // Every iteration keeps each queue's EnQue/DeQue balanced regardless
+        // of which path it takes.
         for (uint32_t s = start_; s < end_; ++s) {
             int32_t t = tiGm.GetValue(s);
             if (t < 0) {
@@ -144,12 +150,14 @@ class KvarnGatherDequantKernel {
             uint32_t pos = static_cast<uint32_t>(t) % group;
             int64_t blk = btGm.GetValue(req * btWidth + blkIdx);
             int64_t slot = b2sGm.GetValue(blk);
-            if (slot >= 0) {
-                continue;  // pool row: written by the caller
-            }
             int64_t d = dstGm.GetValue(s);
-            CopyInRecord(static_cast<uint64_t>(blk), pos);
-            ComputeRecord(pos);
+            if (slot >= 0) {
+                CopyInPool(static_cast<uint64_t>(slot), pos);
+                ComputePool();
+            } else {
+                CopyInRecord(static_cast<uint64_t>(blk), pos);
+                ComputeRecord(pos);
+            }
             CopyOut(d);
         }
     }
@@ -172,6 +180,38 @@ class KvarnGatherDequantKernel {
         auto rope = inRopeQue.AllocTensor<half>();
         DataCopy(rope, cacheHalfGm[(baseByte + rpOff) / 2 + pos * ropeDim], ropeDim);
         inRopeQue.EnQue(rope);
+    }
+
+    __aicore__ inline void CopyInPool(uint64_t slot, uint32_t pos) {
+        // Pool rows are fp16 [r] / [ropeDim] — the same staging shapes the
+        // record path uses for scale (half[r]) and rope (half[ropeDim]).
+        uint64_t row = slot * group + pos;
+        auto lat = inScaleQue.AllocTensor<half>();
+        DataCopy(lat, latPoolGm[row * r], r);
+        inScaleQue.EnQue(lat);
+        auto rope = inRopeQue.AllocTensor<half>();
+        DataCopy(rope, ropePoolGm[row * ropeDim], ropeDim);
+        inRopeQue.EnQue(rope);
+    }
+
+    __aicore__ inline void ComputePool() {
+        auto lat = inScaleQue.DeQue<half>();
+        auto ropeIn = inRopeQue.DeQue<half>();
+
+        auto latFp32Local = latFp32Buf_.Get<float>();
+        auto ropeFp32Local = ropeFp32Buf_.Get<float>();
+        Cast(latFp32Local, lat, RoundMode::CAST_NONE, r);
+        Cast(ropeFp32Local, ropeIn, RoundMode::CAST_NONE, ropeDim);
+        PipeBarrier<PIPE_V>();
+        auto latOut = outLatQue.AllocTensor<bfloat16_t>();
+        Cast(latOut, latFp32Local, RoundMode::CAST_RINT, r);
+        auto ropeOut = outRopeQue.AllocTensor<bfloat16_t>();
+        Cast(ropeOut, ropeFp32Local, RoundMode::CAST_RINT, ropeDim);
+        outLatQue.EnQue(latOut);
+        outRopeQue.EnQue(ropeOut);
+
+        inScaleQue.FreeTensor(lat);
+        inRopeQue.FreeTensor(ropeIn);
     }
 
     __aicore__ inline void ComputeRecord(uint32_t pos) {
@@ -197,6 +237,12 @@ class KvarnGatherDequantKernel {
         PipeBarrier<PIPE_V>();
         Add(qBase, qBase, zp, r);
         PipeBarrier<PIPE_V>();
+        // srow.GetValue is a SCALAR-pipe read of MTE2-copied data; the
+        // TQue event only syncs MTE2 -> V. Fence MTE2 -> S explicitly
+        // (canonical SetFlag/WaitFlag pattern, cf. sync_collectives.h)
+        // or the read races the copy and zeroes whole rows.
+        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
         Muls(qBase, qBase, srow.GetValue(pos), r);
         PipeBarrier<PIPE_V>();
         Cast(latFp32Local, qBase, RoundMode::CAST_NONE, r);

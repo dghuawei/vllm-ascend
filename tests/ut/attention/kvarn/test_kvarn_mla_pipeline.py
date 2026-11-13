@@ -43,8 +43,15 @@ class _FakeCacheCfg:
 
 
 @dataclass
+@dataclass
+class _FakeHfConfig:
+    # Mirrors the GLM-5.3 config.json fields the KVarN path reads.
+    index_topk: int = 2048
+
+
 class _FakeModelCfg:
     max_model_len: int = 8192
+    hf_config: _FakeHfConfig = _FakeHfConfig()
 
 
 @dataclass
@@ -286,6 +293,11 @@ class TestKVarNTopkRemap:
         topk = 2048 if hasattr(layer, "_kvarn_topk") else 32
         topk = min(layer._kvarn_topk(), G * 2)
         sel = torch.randperm(G * 2, device=device)[:topk].to(torch.int32)
+        # Short-sequence contract: the lightning indexer emits -1 in topk
+        # slots beyond a request's sequence; both gather paths must clamp
+        # those to position 0 (a harmless duplicate the sparse call masks
+        # via the per-request remap_lens).
+        sel[-3:] = -1
         ti = sel.view(1, 1, topk).to(device)
 
         lat_sel, rope_sel = (
@@ -295,6 +307,7 @@ class TestKVarNTopkRemap:
         )
 
         def direct(t):
+            t = min(max(int(t), 0), G * 2 - 1)  # mirror the production clamp for -1 slots
             blk, pos = int(t) // G, int(t) % G
             if blk == 1:
                 return layer._lat_pool[slot_b1, pos].to(torch.bfloat16), layer._rope_pool[slot_b1, pos].to(
@@ -364,6 +377,11 @@ class TestKVarNGatherDequantKernel:
 
         topk = min(layer._kvarn_topk(), G * 2)
         sel = torch.randperm(G * 2, device=device)[:topk].to(torch.int32)
+        # Short-sequence contract: the lightning indexer emits -1 in topk
+        # slots beyond a request's sequence; both gather paths must clamp
+        # those to position 0 (a harmless duplicate the sparse call masks
+        # via the per-request remap_lens).
+        sel[-3:] = -1
         ti = sel.view(1, 1, topk).to(device)
         real_bt = torch.tensor([[0, 1, 2]], dtype=torch.int32, device=device)
 
@@ -376,7 +394,7 @@ class TestKVarNGatherDequantKernel:
         lat_ws_ref[dst] = lat_sel
         rope_ws_ref[dst] = rope_sel
 
-        # Fused kernel path (record rows) + the production pool overlay.
+        # Fused kernel path: the kernel handles record AND pool rows.
         import vllm_ascend.vllm_ascend_C  # noqa: F401  (registers torch.ops._C_ascend)
 
         op = getattr(torch.ops._C_ascend, "kvarn_gather_dequant", None)
@@ -385,15 +403,6 @@ class TestKVarNGatherDequantKernel:
         lat_ws = torch.zeros(pad, R, dtype=torch.bfloat16, device=device)
         rope_ws = torch.zeros(pad, ROPE, dtype=torch.bfloat16, device=device)
         max_t = real_bt.shape[1] * G - 1
-        t = ti.reshape(-1).to(torch.int64).clamp(0, max_t)
-        req = layer._remap_req[:topk]
-        blk = real_bt[req, t // G]
-        slot = layer._b2s_t[blk]
-        from_pool = slot >= 0
-        slot_s = torch.where(from_pool, slot, torch.full_like(slot, layer._scratch_slot))
-        pos_s = torch.where(from_pool, t % G, torch.zeros_like(t))
-        pool_lat = layer._lat_pool[slot_s, pos_s].to(torch.bfloat16)
-        pool_rope = layer._rope_pool[slot_s, pos_s].to(torch.bfloat16)
         try:
             op(
                 layer._cache.view(-1, layer._rec),
@@ -409,9 +418,6 @@ class TestKVarNGatherDequantKernel:
                 topk,
                 max_t,
             )
-            sel = from_pool.unsqueeze(-1)
-            lat_ws[dst] = torch.where(sel, pool_lat, lat_ws[dst])
-            rope_ws[dst] = torch.where(sel, pool_rope, rope_ws[dst])
             torch.npu.synchronize()
         except RuntimeError as e:
             if "tiling function does not exist" in str(e):
@@ -420,6 +426,42 @@ class TestKVarNGatherDequantKernel:
 
         assert torch.equal(lat_ws[dst], lat_ws_ref[dst]), "latent rows must be bit-exact"
         assert torch.equal(rope_ws[dst], rope_ws_ref[dst]), "rope rows must be bit-exact"
+
+
+class TestKVarNRemapLens:
+    """The builder must publish per-request valid selection counts
+    (min(seq_len, topk)) into the persistent remap_lens buffer every step,
+    and zero the padded region so graph replays never attend stale rows."""
+
+    def test_lens_track_sequence_lengths(self):
+        device = torch.device("npu")
+        AscendKVarNSFABackend._impls.clear()
+        AscendKVarNSFABackend._ws.clear()
+        vc = _FakeVllmConfig()
+
+        class _Builder(AscendKVarNSFAMetadataBuilder):
+            def __init__(self):
+                AscendKVarNSFAMetadataBuilder.__init__(self, None, ["l0"], vc, device)
+
+        builder = _Builder()
+        builder._preallocate()
+        # request 0: 300 tokens (< topk); request 1: 5000 tokens (> topk).
+        # 5000 tokens span 40 blocks, so the block table needs 40 columns.
+        bt = torch.zeros(2, 40, dtype=torch.int64)
+        bt[0, :3] = torch.arange(3)
+        bt[1, :40] = torch.arange(40)
+        cam = _CAM(bt.tolist(), [300, 5000], [1, 1], [0, 128])
+        builder._kvarn_step(cam)
+        lens = builder.persist.remap_lens.cpu()
+        assert lens[0].item() == 300, "short sequence: lens must equal seq_len"
+        assert lens[1].item() == 2048, "long sequence: lens must clamp to topk"
+        assert int(lens[2:].sum()) == 0, "padded requests must have zero length"
+        # a later step with fewer requests must not leave stale lengths
+        cam = _CAM([list(range(6))], [700], [1], [0])
+        builder._kvarn_step(cam)
+        lens = builder.persist.remap_lens.cpu()
+        assert lens[0].item() == 700
+        assert int(lens[1:].sum()) == 0, "stale lengths must be cleared on smaller batches"
 
 
 class TestKVarNHadamardAbsorption:

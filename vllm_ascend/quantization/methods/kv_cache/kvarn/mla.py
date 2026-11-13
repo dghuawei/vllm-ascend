@@ -126,16 +126,31 @@ def kvarn_mla_flush(
     # Token-major nibble pack, interleaved channel order: byte i of token
     # t holds channel 2i (low nibble) and channel 2i+1 (high nibble) —
     # the order a native int4->fp16 vconv unpack produces.
+    # NOTE(NPU): the nibble pair is combined with contiguous arithmetic
+    # (reshape to channel pairs + weighted sum), NOT strided 0::2/1::2
+    # slices — the strided variant re-gathers per op and dominated the
+    # flush cost (LeftShift alone measured 11 ms/call on [32,128,256]).
+    # Identity: for x in [-8, 7], (x + 16) & 0xF == x & 0xF (two's
+    # complement low nibble), so the +16/&0xF pair yields the stored
+    # nibble without a data-dependent branch.
     qs = q.to(torch.int16) - 8  # [N, R, G] signed nibbles
-    qT = qs.transpose(1, 2).contiguous()  # [N, G, R]
-    packed = (qT[:, :, 0::2] & 0xF) | ((qT[:, :, 1::2] & 0xF) << 4)  # [N, G, R//2]
+    qt = ((qs.view(N, R // 2, 2, G) + 16) & 0xF).to(torch.int16)  # [N, R/2, 2, G]
+    pair_w = torch.tensor((1, 16), dtype=torch.int16, device=latent_tiles.device).view(1, 1, 2, 1)
+    packed = (qt * pair_w).sum(2)  # [N, R/2, G] int16, values in [0, 255]
+    packed = packed.transpose(1, 2).contiguous().to(torch.uint8)  # [N, G, R/2]
 
-    rec = torch.empty(N, REC, dtype=torch.uint8, device=latent_tiles.device)
-    rec[:, :NB] = packed.reshape(N, NB)
-    rec[:, SC : SC + R * 2] = scale_abs.view(torch.uint8).reshape(N, R * 2)
-    rec[:, ZP : ZP + R * 2] = zp_abs.view(torch.uint8).reshape(N, R * 2)
-    rec[:, SR : SR + G * 2] = per_tok.view(torch.uint8).reshape(N, G * 2)
-    rec[:, RP : RP + G * ROPE * 2] = rope_tiles.to(torch.float16).reshape(N, G * ROPE).view(torch.uint8)
+    # Single contiguous cat (2.8x faster than strided column writes into a
+    # preallocated record, bit-identical output).
+    rec = torch.cat(
+        [
+            packed.reshape(N, NB),
+            scale_abs.view(torch.uint8).reshape(N, R * 2),
+            zp_abs.view(torch.uint8).reshape(N, R * 2),
+            per_tok.view(torch.uint8).reshape(N, G * 2),
+            rope_tiles.to(torch.float16).reshape(N, G * ROPE).view(torch.uint8),
+        ],
+        dim=1,
+    )
     return rec
 
 
@@ -165,17 +180,18 @@ def kvarn_mla_dequant(
     G, R = group, kv_lora_rank
 
     packed = records[:, :NB].reshape(N, G, R // 2)
-    lo = packed & 0xF
-    hi = (packed >> 4) & 0xF
+    lo = (packed & 0xF).to(torch.float16)
+    hi = ((packed >> 4) & 0xF).to(torch.float16)
     # Signed-int4 nibbles: values >= 8 wrap to negative (q - 8 encoding).
-    lo = lo - 16 * (lo > 7)
-    hi = hi - 16 * (hi > 7)
     # fp16 intermediates: codes (-8..7) and the fp16 record scales are exact
     # in fp16, and this halves the dominant [N, G, R] memory traffic vs fp32
     # (this path is the per-layer materialize hot spot).
-    q = torch.empty(N, G, R, dtype=torch.float16, device=records.device)
-    q[:, :, 0::2] = lo
-    q[:, :, 1::2] = hi
+    # NOTE(NPU): the even/odd channel interleave is a contiguous
+    # stack+reshape, NOT strided 0::2/1::2 scatters — the strided variant
+    # re-gathers per op and dominated the materialize cost.
+    lo = lo - 16 * (lo > 7).to(torch.float16)
+    hi = hi - 16 * (hi > 7).to(torch.float16)
+    q = torch.stack((lo, hi), dim=-1).reshape(N, G, R)
 
     scale = records[:, SC : SC + R * 2].view(torch.float16)  # [N, R]
     zp = records[:, ZP : ZP + R * 2].view(torch.float16)  # [N, R]
