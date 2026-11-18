@@ -126,7 +126,7 @@ class TestKVarNMLAPipeline:
 
         vc = _FakeVllmConfig()
         layer = _MiniLayer(device, vc)
-        layer._cache = torch.zeros(8, G, 1, 402, dtype=torch.uint8, device=device)
+        layer._cache = torch.zeros(8, G, 1, layer._rec // G, dtype=torch.uint8, device=device)
 
         class _Builder(AscendKVarNSFAMetadataBuilder):
             def __init__(self):
@@ -181,7 +181,7 @@ class TestKVarNMLAPipeline:
         AscendKVarNSFABackend._ws.clear()
         vc = _FakeVllmConfig()
         layer = _MiniLayer(device, vc)
-        layer._cache = torch.zeros(8, G, 1, 402, dtype=torch.uint8, device=device)
+        layer._cache = torch.zeros(8, G, 1, layer._rec // G, dtype=torch.uint8, device=device)
 
         class _Builder(AscendKVarNSFAMetadataBuilder):
             def __init__(self):
@@ -262,7 +262,7 @@ class TestKVarNTopkRemap:
         vc = _FakeVllmConfig()
         layer = _MiniLayer(device, vc)
         layer._ensure_pool(device)
-        layer._cache = torch.zeros(8, G, 1, 402, dtype=torch.uint8, device=device)
+        layer._cache = torch.zeros(8, G, 1, layer._rec // G, dtype=torch.uint8, device=device)
 
         class _Builder(AscendKVarNSFAMetadataBuilder):
             def __init__(self):
@@ -350,7 +350,7 @@ class TestKVarNGatherDequantKernel:
         vc = _FakeVllmConfig()
         layer = _MiniLayer(device, vc)
         layer._ensure_pool(device)
-        layer._cache = torch.zeros(8, G, 1, 402, dtype=torch.uint8, device=device)
+        layer._cache = torch.zeros(8, G, 1, layer._rec // G, dtype=torch.uint8, device=device)
 
         class _Builder(AscendKVarNSFAMetadataBuilder):
             def __init__(self):

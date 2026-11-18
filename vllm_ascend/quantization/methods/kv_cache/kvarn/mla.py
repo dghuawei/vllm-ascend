@@ -71,7 +71,10 @@ def kvarn_mla_tile_layout(
     sr = zp + kv_lora_rank * 2
     rp = sr + group * 2
     rec = rp + group * rope_dim * 2
-    assert bits == 4, "MLA tile currently validates 4-bit only"
+    assert bits == 4, (
+        "MLA tile validates 4-bit only (2-bit fused key+value latents destroy "
+        "attention; see KVARN_INT2_SUPPORT_DIFF.txt)"
+    )
     assert rec % group == 0
     return nb, sc, zp, sr, rp, rec, rec // group
 

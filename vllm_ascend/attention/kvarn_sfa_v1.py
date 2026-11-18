@@ -33,6 +33,7 @@ from dataclasses import dataclass
 import torch
 import torch_npu
 from vllm.config import get_current_vllm_config_or_none
+from vllm.logger import logger
 from vllm.model_executor.utils import replace_parameter
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
 
@@ -51,6 +52,18 @@ from vllm_ascend.quantization.methods.kv_cache.kvarn.mla import (
     kvarn_mla_tile_layout,
 )
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, maybe_trans_nz
+
+
+def _kvarn_token_expand(base: torch.Tensor, rem: torch.Tensor) -> torch.Tensor:
+    """Expand per-block values to per-token plan entries.
+
+    Returns ``base[i] + t`` for every block ``i`` (in order) and every
+    ``t in range(rem[i])`` — the vectorized form of the per-token plan
+    loops, whose Python cost (~8 us/token) idled the device every step.
+    """
+    starts = torch.cumsum(rem, 0) - rem
+    t = torch.arange(int(rem.sum()), dtype=torch.int64) - starts.repeat_interleave(rem)
+    return base.repeat_interleave(rem) + t
 
 
 def is_kvarn_mla(vllm_config) -> bool:
@@ -209,9 +222,7 @@ class AscendKVarNSFAMetadataBuilder(AttentionMetadataBuilder):
         # at the next build (one-step flush lag). Add per-request partial
         # decode blocks and fp16 sink blocks, plus margin.
         self.pool_slots_cap = max(
-            2 * ((sched.max_num_batched_tokens + self.group - 1) // self.group)
-            + 2 * sched.max_num_seqs
-            + 8,
+            2 * ((sched.max_num_batched_tokens + self.group - 1) // self.group) + 2 * sched.max_num_seqs + 8,
             64,
         )
         # KVARN_MLA_WS_BLOCKS caps the materialize capacity (max packed
@@ -430,27 +441,47 @@ class AscendKVarNSFAMetadataBuilder(AttentionMetadataBuilder):
                     )
                 slot = self.shared.alloc_slot()
                 self.shared.slot_block[slot] = sm
-                self.shared.slot_fill[slot] = 0
                 self.shared.block_to_slot[sm] = slot
 
-        # 3) flush completed tiles into packed records (eager, between
-        # steps/replays — never inside the captured region)
-        flush_slots, flush_blocks = [], []
-        for slot in range(self.shared.num_slots):
-            blk = self.shared.slot_block[slot]
-            if blk >= 0 and self.shared.slot_fill[slot] >= G:
-                flush_slots.append(slot)
-                flush_blocks.append(blk)
-        if flush_slots:
+        # 3) per-block columns in (request, block) order — the ground
+        # truth both the flush below and the materialize plan consume.
+        n_blocks_t = torch.tensor(n_blocks_per_req, dtype=torch.int64)
+        seq_t = torch.tensor(seq_lens, dtype=torch.int64)
+        ws_blk_of_req = torch.cumsum(n_blocks_t, 0) - n_blocks_t
+        req_of_blk = torch.repeat_interleave(torch.arange(num_reqs, dtype=torch.int64), n_blocks_t)
+        j_of_blk = torch.arange(int(n_blocks_t.sum()), dtype=torch.int64) - ws_blk_of_req[req_of_blk]
+        ws_blk_of_blk = ws_blk_of_req[req_of_blk] + j_of_blk
+        blk_of_blk = block_table[req_of_blk, j_of_blk].long()
+        rem_of_blk = (seq_t[req_of_blk] - j_of_blk * G).clamp_(max=G)
+        slot_of_blk = self.shared.block_to_slot[blk_of_blk]
+        h_bt = p.h_ws_bt
+        h_bt.zero_()
+        h_bt[req_of_blk, j_of_blk] = ws_blk_of_blk.to(torch.int32)
+
+        # 3b) flush blocks fully written by PAST steps into packed records
+        # (eager, between steps/replays — never inside the captured
+        # region). Completeness is derived from the block table every
+        # build: a block is complete iff its request wrote all G rows
+        # before this step, (j+1)*G <= seq_len - scheduled_this_step. The
+        # previous accumulated slot_fill counter could not tell owners of
+        # a recycled block id apart: across an idle gap no build runs to
+        # reclaim the dead owner's slot, the new owner adopted the stale
+        # counter, and the summed count flushed the new owner's PARTIAL
+        # block mid-fill (the "partial block has no pool slot" error).
+        qsl = cam.query_start_loc_cpu[: num_reqs + 1]
+        past_written = seq_t - (qsl[1:] - qsl[:-1])
+        flush_mask = (slot_of_blk >= 0) & (past_written[req_of_blk] >= (j_of_blk + 1) * G)
+        if flush_mask.any():
+            flush_slots = slot_of_blk[flush_mask].tolist()
+            flush_blocks = blk_of_blk[flush_mask].tolist()
             self._flush_tiles(flush_slots, flush_blocks)
-            for slot in flush_slots:
-                blk = self.shared.slot_block[slot]
+            for slot, blk in zip(flush_slots, flush_blocks):
                 self.shared.block_to_slot[blk] = -1
                 self.shared.slot_block[slot] = -1
-                self.shared.slot_fill[slot] = 0
                 self.shared.free_slots.append(slot)
+            slot_of_blk[flush_mask] = -1
 
-        # 4) mirror block->slot in the persistent device buffer; count pending
+        # 4) mirror block->slot in the persistent device buffer
         p.b2s_t[: self.shared.capacity].copy_(self.shared.block_to_slot, non_blocking=True)
         # Per-request valid selection counts for the remapped sparse call:
         # min(seq_len, topk). Padded requests (graph padding beyond
@@ -461,8 +492,6 @@ class AscendKVarNSFAMetadataBuilder(AttentionMetadataBuilder):
         for b, s in enumerate(seq_lens):
             h_lens[b] = s if s < topk else topk
         p.remap_lens.copy_(h_lens, non_blocking=True)
-        for sm in valid_sm:
-            self.shared.slot_fill[int(self.shared.block_to_slot[sm // G])] += 1
 
         # 4b) write plan: flat pool rows for this step's tokens. The chain is
         # identical for every layer, so compute it once host-side (the CPU
@@ -481,47 +510,37 @@ class AscendKVarNSFAMetadataBuilder(AttentionMetadataBuilder):
         # 5) materialize plan into the persistent host staging buffers.
         # Workspace rows advance at BLOCK granularity (the paged view the
         # sparse op consumes requires full G-row blocks per request block).
-        import logging as _logging
-
-        _kv_logger = _logging.getLogger(__name__)
-
+        # One tensor row per (request, block) pair, expanded per token by
+        # _kvarn_token_expand; plan entries beyond the real ones keep the
+        # scratch targets fill_scratch wrote.
         p.fill_scratch(G)
-        h_src, h_dst = p.h_pool_src, p.h_pool_dst
-        h_qb, h_qd = p.h_quant_blocks, p.h_quant_dst
-        n_pool = 0
-        n_quant = 0
-        row = 0
-        h_bt = p.h_ws_bt
-        h_bt.zero_()
-        for b, n in enumerate(n_blocks_per_req):
-            base_block = row // G
-            h_bt[b, :n] = torch.arange(base_block, base_block + n, dtype=torch.int32)
-            for j in range(n):
-                blk = int(block_table[b, j])
-                slot = int(self.shared.block_to_slot[blk])
-                rem = min(G, seq_lens[b] - j * G)
-                dst0 = row + j * G
-                if slot >= 0:
-                    for t in range(rem):
-                        h_src[n_pool] = slot * G + t
-                        h_dst[n_pool] = dst0 + t
-                        n_pool += 1
-                else:
-                    if rem < G and valid_sm:
-                        _kv_logger.error(
-                            "kvarn_sfa: partial block %d (rem=%d) has no pool slot; req=%d seq=%d j=%d",
-                            blk,
-                            rem,
-                            b,
-                            seq_lens[b],
-                            j,
-                        )
-                    h_qb[n_quant] = blk
-                    for t in range(rem):
-                        h_qd[n_quant * G + t] = dst0 + t
-                    n_quant += 1
-            row += n * G
-        total_rows = row
+
+        # Pool blocks copy rem rows pool -> workspace; quantized blocks
+        # dequant rem rows into their G-stride of h_quant_dst.
+        is_pool = slot_of_blk >= 0
+        pool_rem = rem_of_blk[is_pool]
+        n_pool = int(pool_rem.sum())
+        if n_pool:
+            p.h_pool_src[:n_pool] = _kvarn_token_expand(slot_of_blk[is_pool] * G, pool_rem)
+            p.h_pool_dst[:n_pool] = _kvarn_token_expand(ws_blk_of_blk[is_pool] * G, pool_rem)
+        q_rem = rem_of_blk[~is_pool]
+        n_quant = int(q_rem.numel())
+        if n_quant:
+            p.h_quant_blocks[:n_quant] = blk_of_blk[~is_pool]
+            pos = _kvarn_token_expand(torch.arange(n_quant, dtype=torch.int64) * G, q_rem)
+            p.h_quant_dst[pos] = _kvarn_token_expand(ws_blk_of_blk[~is_pool] * G, q_rem)
+
+        if valid_sm:
+            for idx in ((~is_pool) & (rem_of_blk < G)).nonzero(as_tuple=False).flatten().tolist():
+                logger.error(
+                    "kvarn_sfa: partial block %d (rem=%d) has no pool slot; req=%d seq=%d j=%d",
+                    int(blk_of_blk[idx]),
+                    int(rem_of_blk[idx]),
+                    int(req_of_blk[idx]),
+                    int(seq_t[req_of_blk[idx]]),
+                    int(j_of_blk[idx]),
+                )
+        total_rows = int(n_blocks_t.sum()) * G
         assert n_pool <= p.pool_cap and n_quant <= p.qblk_cap, (
             f"kvarn_sfa plan overflow: pool {n_pool}/{p.pool_cap}, quant {n_quant}/{p.qblk_cap}"
         )

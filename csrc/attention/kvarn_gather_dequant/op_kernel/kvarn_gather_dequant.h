@@ -25,14 +25,13 @@
  *   pos  = t % group
  *   slot = b2s[blk]                        (>=0: pool row, <0: packed record)
  *   pool:  latWs[dst[s]] = cast(latPool[slot, pos])            (fp16 -> bf16)
- *   record: latWs[dst[s]] = cast((q4 * scale + zp) * s_row)    (fp16 -> bf16)
+ *   record: latWs[dst[s]] = cast((q * scale + zp) * s_row)     (fp16 -> bf16)
  *           ropeWs[dst[s]] = cast(record rope / pool rope)
- * The nibble pairing is split-halves: byte i of token t packs channel i
- * (low nibble) and channel i + r/2 (high nibble), so the dequant is pure
- * elementwise — matching kvarn_mla_flush / kvarn_mla_dequant exactly.
- * Nibble extraction is bitwise (And with a constant 0xF0 mask) plus exact
- * fp16 arithmetic: hi = (x & 0xF0) * 2^-4, lo = x - (x & 0xF0).
- * All cross-engine dataflow uses TQue EnQue/DeQue (canonical sync).
+ * The nibble pairing is interleaved: byte i of token t packs channel 2i
+ * (low nibble) and channel 2i+1 (high nibble) — the order a native
+ * vconv_s42f16 unpack produces, matching kvarn_mla_flush /
+ * kvarn_mla_dequant exactly. All cross-engine dataflow uses TQue
+ * EnQue/DeQue (canonical sync).
  */
 
 #ifndef KVARN_GATHER_DEQUANT_KERNEL_H
