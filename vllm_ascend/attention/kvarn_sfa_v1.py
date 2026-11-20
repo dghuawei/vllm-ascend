@@ -468,9 +468,23 @@ class AscendKVarNSFAMetadataBuilder(AttentionMetadataBuilder):
         # reclaim the dead owner's slot, the new owner adopted the stale
         # counter, and the summed count flushed the new owner's PARTIAL
         # block mid-fill (the "partial block has no pool slot" error).
+        # Attention-sink blocks (each request's block 0, the system prompt
+        # and template start) are pinned in the fp16 pool for the
+        # request's lifetime — the same preserve strategy as the dense
+        # path (kvarn_v1.py); sinks are known quality-sensitive and cost
+        # one pool slot per request (accounted in pool_slots_cap's
+        # per-request term). free_slot clears the flag when the request
+        # dies and the reclaim frees the slot. Stale flags on recycled
+        # block ids are cleared every build (clear-then-mark over the
+        # active blocks), so an id adopted as an interior block never
+        # inherits its dead owner's pin.
+        self.shared.sinks[blk_of_blk] = False
+        self.shared.sinks[blk_of_blk[ws_blk_of_req[n_blocks_t > 0]]] = True
         qsl = cam.query_start_loc_cpu[: num_reqs + 1]
         past_written = seq_t - (qsl[1:] - qsl[:-1])
-        flush_mask = (slot_of_blk >= 0) & (past_written[req_of_blk] >= (j_of_blk + 1) * G)
+        flush_mask = (
+            (slot_of_blk >= 0) & (past_written[req_of_blk] >= (j_of_blk + 1) * G) & ~self.shared.sinks[blk_of_blk]
+        )
         if flush_mask.any():
             flush_slots = slot_of_blk[flush_mask].tolist()
             flush_blocks = blk_of_blk[flush_mask].tolist()

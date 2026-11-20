@@ -152,7 +152,7 @@ class TestKVarNMLAPipeline:
         plan = builder._kvarn_step(_CAM([[0, 1, 2]], [384], [84], sm2))
         _write_rows(layer, builder, torch.tensor(sm2), lat_rot[300:], rope[300:])
 
-        assert layer._cache[0].any().item(), "block 0 must hold a record"
+        assert not layer._cache[0].any().item(), "sink block 0 must stay in the fp16 pool"
         assert layer._cache[1].any().item(), "block 1 must hold a record"
         assert not layer._cache[2].any().item(), "block 2 flushed next build"
 
@@ -194,9 +194,13 @@ class TestKVarNMLAPipeline:
         builder._kvarn_step(_CAM([[0, 1]], [256], [256], [b * G + p for b in (0, 1) for p in range(G)]))
         builder._kvarn_step(_CAM([[0, 1, 2]], [257], [1], [2 * G]))
         builder._kvarn_step(_CAM([[5, 6]], [129], [129], [5 * G + p for p in range(G)] + [6 * G]))
-        # no crash; the new request's plan reads only blocks 5,6
+        # no crash; the new request's plan reads only blocks 5,6 — both
+        # from the pool: block 5 is the new request's block 0 (its
+        # attention sink, pinned fp16), block 6 is its frontier.
         plan = builder._kvarn_step(_CAM([[5, 6]], [130], [1], [6 * G + 1]))
-        assert plan.quant_block_ids[: plan.n_quant].tolist() == [5]
+        assert plan.n_quant == 0, "the reused id 5 is the new request's sink — stays fp16"
+        assert builder.shared.block_to_slot[5] >= 0, "sink block 5 must hold its pool slot"
+        assert bool(builder.shared.sinks[5]), "block 5 must be marked as the new request's sink"
         # block 6 positions 0..1 come from the pool (2 rows)
         assert plan.num_reqs == 1
 
@@ -426,6 +430,58 @@ class TestKVarNGatherDequantKernel:
 
         assert torch.equal(lat_ws[dst], lat_ws_ref[dst]), "latent rows must be bit-exact"
         assert torch.equal(rope_ws[dst], rope_ws_ref[dst]), "rope rows must be bit-exact"
+
+
+class TestKVarNSinkPreserve:
+    """Each request's block 0 (the attention sink: system prompt and
+    template start) is pinned in the fp16 pool for the request's
+    lifetime — never flushed to a record — and the pin (slot + sink
+    flag) is released when the request dies."""
+
+    def test_sink_block_stays_fp16(self):
+        torch.manual_seed(7)
+        device = torch.device("npu")
+        AscendKVarNSFABackend._impls.clear()
+        AscendKVarNSFABackend._ws.clear()
+        vc = _FakeVllmConfig()
+        layer = _MiniLayer(device, vc)
+        layer._cache = torch.zeros(8, G, 1, layer._rec // G, dtype=torch.uint8, device=device)
+
+        class _Builder(AscendKVarNSFAMetadataBuilder):
+            def __init__(self):
+                AscendKVarNSFAMetadataBuilder.__init__(self, None, ["l0"], vc, device)
+
+        AscendKVarNSFABackend._impls.append(layer)
+        builder = _Builder()
+
+        H = kvarn_hadamard(R, device)
+        lat = torch.randn(513, R, device=device, dtype=torch.float16)
+        rope = torch.randn(513, ROPE, device=device, dtype=torch.float16)
+        lat_rot = lat @ H
+
+        # Step 1: prefill 512 tokens -> blocks 0..3 complete.
+        sm1 = list(range(512))
+        builder._kvarn_step(_CAM([[0, 1, 2, 3]], [512], [512], sm1))
+        _write_rows(layer, builder, torch.tensor(sm1), lat_rot, rope)
+
+        # Step 2: decode 1 token (seq 513; block 4 is the new frontier).
+        # Blocks 1..3 are complete and flush; block 0 is the sink and must not.
+        plan = builder._kvarn_step(_CAM([[0, 1, 2, 3, 4]], [513], [1], [512]))
+        _write_rows(layer, builder, torch.tensor([512]), lat_rot[512:], rope[512:])
+
+        assert bool(builder.shared.sinks[0]), "block 0 must be marked as a sink"
+        assert builder.shared.block_to_slot[0] >= 0, "sink block must hold its pool slot"
+        assert not layer._cache[0].any().item(), "sink block must never flush to a record"
+        for b in (1, 2, 3):
+            assert layer._cache[b].any().item(), f"block {b} must hold a record"
+        # The plan routes the sink through the pool: blocks 1..3 are records.
+        assert plan.n_quant == 3, "only the non-sink blocks take the record path"
+
+        # Request dies: a later build without it must reclaim the sink's
+        # slot and clear the flag (free_slot owns the flag lifecycle).
+        builder._kvarn_step(_CAM([[5]], [1], [1], [5 * G]))
+        assert builder.shared.block_to_slot[0] == -1, "dead sink's slot must be reclaimed"
+        assert not bool(builder.shared.sinks[0]), "dead sink's flag must be cleared"
 
 
 class TestKVarNRemapLens:
