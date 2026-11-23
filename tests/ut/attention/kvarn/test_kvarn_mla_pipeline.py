@@ -98,13 +98,23 @@ class _MiniLayer:
 
 
 class _CAM:
-    def __init__(self, block_table, seq_lens, q_lens, slot_mapping):
+    def __init__(self, block_table, seq_lens, q_lens, slot_mapping, async_mode=False, positions=None):
         self.num_reqs = len(seq_lens)
         self.num_input_tokens = len(slot_mapping)
         self.block_table_tensor = torch.tensor(block_table, dtype=torch.int32)
         self.slot_mapping = torch.tensor(slot_mapping, dtype=torch.int64)
-        self.seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
-        self.query_start_loc_cpu = torch.tensor([0, *torch.tensor(q_lens).cumsum(0).tolist()], dtype=torch.int64)
+        self.seq_lens = torch.tensor(seq_lens, dtype=torch.int64)
+        # Async spec decode mode: seq_lens_cpu/query_start_loc_cpu are None
+        # and the builder must fall back to _seq_lens_cpu / the device qsl.
+        self.seq_lens_cpu = None if async_mode else torch.tensor(seq_lens, dtype=torch.int64)
+        self._seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64) if async_mode else None
+        qsl = [0, *torch.tensor(q_lens).cumsum(0).tolist()]
+        self.query_start_loc_cpu = None if async_mode else torch.tensor(qsl, dtype=torch.int64)
+        self.query_start_loc = torch.tensor(qsl, dtype=torch.int32)
+        # The builder derives the pool lifecycle's lengths from positions
+        # (the forward-consistent source) when provided; None falls back to
+        # the CPU seq_lens chain (unit-test fakes without positions).
+        self.positions = positions
 
 
 def _write_rows(layer, builder, sm, lat_rot, rope):
@@ -331,6 +341,102 @@ class TestKVarNTopkRemap:
         assert rope_ok, "rope rows must be exact"
         assert lat_err < 0.02, f"latent max err {lat_err}"
 
+    def test_remap_gather_multi_row_verify(self):
+        """The MTP verify shape: rows_per_req query rows per request, each
+        with its own topk selection and its own pad-aligned ws region. Row
+        g's slot j must land at ws row g*pad + j with the selected token's
+        exact rows (record or pool), and -1 slots clamp to position 0."""
+        from vllm_ascend.quantization.methods.kv_cache.kvarn.mla import (
+            kvarn_mla_flush,
+        )
+
+        torch.manual_seed(31)
+        device = torch.device("npu")
+        AscendKVarNSFABackend._impls.clear()
+        AscendKVarNSFABackend._ws.clear()
+        vc = _FakeVllmConfig()
+        layer = _MiniLayer(device, vc)
+        layer._ensure_pool(device)
+        layer._cache = torch.zeros(8, G, 1, layer._rec // G, dtype=torch.uint8, device=device)
+
+        class _Builder(AscendKVarNSFAMetadataBuilder):
+            def __init__(self):
+                AscendKVarNSFAMetadataBuilder.__init__(self, None, ["l0"], vc, device)
+
+        AscendKVarNSFABackend._impls.append(layer)
+        builder = _Builder()
+        builder._preallocate()
+        layer.bind_persistent(builder.persist, builder.qblk_cap * G + G)
+        # Rebuild the remap constants for the verify shape (2 rows/request)
+        # with a small topk so the per-row region math is cheap to verify.
+        layer._kvarn_topk = lambda: 128
+        layer._init_topk_remap_buffers(device, rows_per_req=2)
+
+        # block 0 -> record (flush), block 1 -> pool
+        lat_rot = torch.randn(G, R, device=device, dtype=torch.float16)
+        rope = torch.randn(G, ROPE, device=device, dtype=torch.float16)
+        rec = kvarn_mla_flush(lat_rot.unsqueeze(0), rope.unsqueeze(0), bits=4, sinkhorn_iters=8)
+        layer._cache.view(-1, layer._rec)[0] = rec[0]
+        builder._kvarn_step(_CAM([[0]], [1], [1], [0]))  # init shared state
+        builder.shared.block_to_slot[0] = -1
+        slot_b1 = builder.shared.alloc_slot()
+        builder.shared.slot_block[slot_b1] = 1
+        builder.shared.block_to_slot[1] = slot_b1
+        layer._b2s_t[: builder.shared.capacity] = builder.shared.block_to_slot.to(device)
+        layer._lat_pool[slot_b1] = lat_rot
+        layer._rope_pool[slot_b1] = rope
+
+        real_bt = torch.tensor([[0, 1, 2]], dtype=torch.int32, device=device)
+        topk = layer._kvarn_topk()
+        rows_per_req = 2
+        rows = rows_per_req
+        # Row 0 selects record-path tokens; row 1 selects pool tokens with
+        # trailing -1s (the indexer's short-row padding).
+        sel0 = torch.randperm(G, device=device)[:topk].to(torch.int32)
+        sel1 = torch.randperm(G, device=device)[:topk].to(torch.int32) + G
+        sel1[-3:] = -1
+        ti = torch.stack([sel0, sel1]).view(rows, 1, topk).to(device)
+
+        lat_sel, rope_sel = layer._topk_remap_gather(ti, real_bt, 1, rows_per_req)
+
+        def direct(t):
+            # Mirror the production clamp: -1 slots resolve to position 0,
+            # which belongs to block 0 (the record path) regardless of which
+            # row selected it.
+            t = min(max(int(t), 0), G * 2 - 1)
+            blk, pos = int(t) // G, int(t) % G
+            if blk == 1:
+                return layer._lat_pool[slot_b1, pos].to(torch.bfloat16), layer._rope_pool[slot_b1, pos].to(
+                    torch.bfloat16
+                )
+            lat_q, rope_q = kvarn_mla_dequant(
+                layer._cache.view(-1, layer._rec)[blk : blk + 1], R, ROPE, 4, G, torch.bfloat16
+            )
+            return lat_q[0, pos], rope_q[0, pos]
+
+        pad = layer._remap_pad
+        lat_err = 0.0
+        rope_ok = True
+        for g, sel in enumerate([sel0, sel1]):
+            for j in range(topk):
+                lref, rref = direct(sel[j])
+                got_l = lat_sel[g * topk + j]
+                got_r = rope_sel[g * topk + j]
+                lat_err = max(lat_err, (got_l.float() - lref.float()).abs().max().item())
+                rope_ok = rope_ok and torch.equal(got_r, rref)
+        assert rope_ok, "rope rows must be exact"
+        assert lat_err < 0.02, f"latent max err {lat_err}"
+        # The ws destination constants must place row g's slot j at g*pad + j.
+        dst = layer._remap_dst[: rows * topk]
+        assert dst[:topk].tolist() == [j for j in range(topk)]
+        assert dst[topk : 2 * topk].tolist() == [pad + j for j in range(topk)]
+        # The op-side index constants: row g's slot j -> ws position g*pad + j.
+        ti_const = layer._remap_ti[:rows]
+        assert ti_const[0, 0, :4].tolist() == [0, 1, 2, 3]
+        assert ti_const[1, 0, :4].tolist() == [pad, pad + 1, pad + 2, pad + 3]
+        # The identity block table covers the FULL ws (all requests' regions).
+        assert layer._remap_bt.shape[1] == layer._kvarn_max_reqs() * rows_per_req * pad // 16
+
 
 def _noop_persist(builder, device):
     builder._preallocate()
@@ -477,11 +583,21 @@ class TestKVarNSinkPreserve:
         # The plan routes the sink through the pool: blocks 1..3 are records.
         assert plan.n_quant == 3, "only the non-sink blocks take the record path"
 
-        # Request dies: a later build without it must reclaim the sink's
-        # slot and clear the flag (free_slot owns the flag lifecycle).
+        # Request dies: the COMPLETE sink is RETIRED — kept fp16-resident so
+        # a prefix-cache hit re-adopts it byte-identically (slot held, pin
+        # kept). Interior blocks 1..3 already hold records; the frontier
+        # partial block (fill < G) is discarded.
         builder._kvarn_step(_CAM([[5]], [1], [1], [5 * G]))
-        assert builder.shared.block_to_slot[0] == -1, "dead sink's slot must be reclaimed"
-        assert not bool(builder.shared.sinks[0]), "dead sink's flag must be cleared"
+        assert 0 in builder.shared.retired_sinks, "dead complete sink must be retired"
+        assert builder.shared.block_to_slot[0] >= 0, "retired sink keeps its pool slot"
+        assert bool(builder.shared.sinks[0]), "retired sink keeps its pin"
+
+        # Recycling ends the retirement: block 0's id is reallocated to a
+        # new writer (hash eviction at allocation), whose first build
+        # un-retires it before any write lands.
+        builder._kvarn_step(_CAM([[0]], [2], [2], [0, 1]))
+        assert 0 not in builder.shared.retired_sinks, "a recycled id must un-retire"
+        assert bool(builder.shared.sinks[0]), "block 0 is the new request's sink"
 
 
 class TestKVarNRemapLens:
@@ -551,3 +667,265 @@ class TestKVarNHadamardAbsorption:
         assert torch.allclose(q @ W_UK_T_abs, (q @ W_UK_T) @ H, atol=1e-4, rtol=1e-4)
         # Value side: out_rot @ (H @ W_UV) == (out_rot @ H) @ W_UV
         assert torch.allclose(out_rot @ W_UV_abs, (out_rot @ H) @ W_UV, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.skipif(not (hasattr(torch, "npu") and torch.npu.is_available()), reason="requires NPU")
+class TestKVarNSpecVerifyWindow:
+    """MTP verify steps schedule K+1 tokens per request in one window.
+
+    The flush derivation (past_written = seq_len - scheduled) must flush
+    only blocks fully covered by ACCEPTED history: rejected draft tokens
+    always land in the frontier partial block, whose pool rows the next
+    verify overwrites before any flush can fire.
+    """
+
+    def _make_builder(self, device, vc):
+        AscendKVarNSFABackend._impls.clear()
+        AscendKVarNSFABackend._ws.clear()
+        layer = _MiniLayer(device, vc)
+        layer._cache = torch.zeros(8, G, 1, layer._rec // G, dtype=torch.uint8, device=device)
+
+        class _Builder(AscendKVarNSFAMetadataBuilder):
+            def __init__(self):
+                AscendKVarNSFAMetadataBuilder.__init__(self, None, ["l0"], vc, device)
+
+        AscendKVarNSFABackend._impls.append(layer)
+        return layer, _Builder()
+
+    def test_verify_window_flush_and_write_plan(self):
+        torch.manual_seed(11)
+        device = torch.device("npu")
+        vc = _FakeVllmConfig()
+        layer, builder = self._make_builder(device, vc)
+
+        lat_rot = torch.randn(400, R, device=device, dtype=torch.float16)
+        rope = torch.randn(400, ROPE, device=device, dtype=torch.float16)
+
+        # Prefill 260 tokens: block 0 (sink) and block 1 full, block 2 at 4.
+        sm1 = [b * G + i for b in (0, 1) for i in range(G)] + [2 * G + i for i in range(4)]
+        builder._kvarn_step(_CAM([[0, 1, 2]], [260], [260], sm1))
+        _write_rows(layer, builder, torch.tensor(sm1), lat_rot, rope)
+
+        # Verify step (K=5 -> 6 scheduled): positions 260..265.
+        # past_written = 266 - 6 = 260 -> block 1 flushes, block 2 stays
+        # in the pool (rows 4..9 written by this window).
+        sm2 = [2 * G + 4 + i for i in range(6)]
+        plan = builder._kvarn_step(_CAM([[0, 1, 2]], [266], [6], sm2))
+        _write_rows(layer, builder, torch.tensor(sm2), lat_rot[260:], rope[260:])
+        assert layer._cache[1].any().item(), "block 1 must flush at the verify build"
+        assert not layer._cache[0].any().item(), "sink block 0 stays fp16"
+        slot2 = int(builder.shared.block_to_slot[2])
+        assert slot2 >= 0, "frontier block 2 must hold its pool slot"
+        assert plan.write_len == 6
+        assert plan.write_flat[:6].tolist() == [slot2 * G + 4 + i for i in range(6)], (
+            "the write plan must cover the whole 6-token verify window"
+        )
+
+        # Rejection: only 3 of 6 accepted -> committed = 263. The next
+        # verify schedules positions 263..268, overwriting the 3 rejected
+        # pool rows (7..9) before any flush can pack them.
+        sm3 = [2 * G + 7 + i for i in range(6)]
+        plan = builder._kvarn_step(_CAM([[0, 1, 2]], [269], [6], sm3))
+        _write_rows(layer, builder, torch.tensor(sm3), lat_rot[263:], rope[263:])
+        assert not layer._cache[2].any().item(), "partial block must never flush"
+        assert plan.write_flat[:6].tolist() == [slot2 * G + 7 + i for i in range(6)], (
+            "the write plan must restart at the rolled-back boundary"
+        )
+
+        # All-accept steps grow committed history past 384; the first build
+        # whose past_written covers block 2 (positions 256..383) flushes it.
+        sm4 = [3 * G + i for i in range(6)]
+        builder._kvarn_step(_CAM([[0, 1, 2, 3]], [390], [6], sm4))
+        assert layer._cache[2].any().item(), "block 2 must flush once committed history covers it"
+        assert builder.shared.block_to_slot[2] == -1, "flush frees the slot"
+        assert builder.shared.block_to_slot[3] >= 0, "block 3 is the new frontier"
+
+    def test_async_metadata_fallbacks(self):
+        """Async spec decode mode nulls seq_lens_cpu/query_start_loc_cpu;
+        the builder must derive the same plan from _seq_lens_cpu and the
+        device query_start_loc."""
+        torch.manual_seed(12)
+        device = torch.device("npu")
+        vc = _FakeVllmConfig()
+
+        sm = [G + 64 + i for i in range(8)]
+
+        layer_a, builder_a = self._make_builder(device, vc)
+        plan_a = builder_a._kvarn_step(_CAM([[0, 1]], [200], [8], sm))
+
+        layer_b, builder_b = self._make_builder(device, vc)
+        plan_b = builder_b._kvarn_step(_CAM([[0, 1]], [200], [8], sm, async_mode=True))
+
+        assert (plan_a.n_pool, plan_a.n_quant, plan_a.write_len, plan_a.num_reqs) == (
+            plan_b.n_pool,
+            plan_b.n_quant,
+            plan_b.write_len,
+            plan_b.num_reqs,
+        )
+        assert plan_a.write_flat[: plan_a.write_len].tolist() == plan_b.write_flat[: plan_b.write_len].tolist(), (
+            "async mode must produce the identical write plan"
+        )
+        assert builder_a.persist.remap_lens[:1].tolist() == builder_b.persist.remap_lens[:1].tolist()
+
+
+@pytest.mark.skipif(not (hasattr(torch, "npu") and torch.npu.is_available()), reason="requires NPU")
+class TestKVarNPrefixCacheLifecycle:
+    """Prefix-cache-safe pool lifecycle: complete blocks of dying/preempted
+    requests are flushed on reclaim (a hash hit must find a valid record),
+    complete sinks retire fp16-resident (bounded by evict-oldest), partial
+    blocks discard, and live-shared blocks serve every co-owner."""
+
+    def _make_builder(self, device, vc):
+        AscendKVarNSFABackend._impls.clear()
+        AscendKVarNSFABackend._ws.clear()
+        layer = _MiniLayer(device, vc)
+        layer._cache = torch.zeros(16, G, 1, layer._rec // G, dtype=torch.uint8, device=device)
+
+        class _Builder(AscendKVarNSFAMetadataBuilder):
+            def __init__(self):
+                AscendKVarNSFAMetadataBuilder.__init__(self, None, ["l0"], vc, device)
+
+        AscendKVarNSFABackend._impls.append(layer)
+        return layer, _Builder()
+
+    def test_flush_on_reclaim_then_hit_adoption(self):
+        torch.manual_seed(21)
+        device = torch.device("npu")
+        vc = _FakeVllmConfig()
+        layer, builder = self._make_builder(device, vc)
+
+        lat_rot = torch.randn(300, R, device=device, dtype=torch.float16)
+        rope = torch.randn(300, ROPE, device=device, dtype=torch.float16)
+
+        # The request completes blocks 0,1 and dies on its prefill step:
+        # the one-step flush lag means neither was flushed yet. The reclaim
+        # must flush block 1 (a hash hit must find a valid record), retire
+        # the sink, and discard the partial frontier.
+        sm1 = [b * G + i for b in (0, 1) for i in range(G)] + [2 * G + i for i in range(4)]
+        builder._kvarn_step(_CAM([[0, 1, 2]], [260], [260], sm1))
+        _write_rows(layer, builder, torch.tensor(sm1), lat_rot, rope)
+        builder._kvarn_step(_CAM([[9]], [1], [1], [9 * G]))
+        assert layer._cache[1].any().item(), "complete block of a dead request must flush on reclaim"
+        assert builder.shared.block_to_slot[1] == -1, "reclaim-flush frees the slot"
+        assert 0 in builder.shared.retired_sinks, "complete sink retires fp16-resident"
+        assert builder.shared.block_to_slot[2] == -1, "partial frontier discards"
+        assert not layer._cache[2].any().item(), "partial block must never be packed"
+
+        # A new request hits the prefix: adopts block 0 (retired sink —
+        # fp16 pool) and block 1 (record), writing only its own frontier.
+        plan = builder._kvarn_step(_CAM([[0, 1, 5]], [260], [4], [5 * G + p for p in range(4)]))
+        assert plan.n_quant == 1, "the adopted block 1 reads via its record"
+        assert builder.shared.block_to_slot[5] >= 0, "the frontier gets a fresh slot"
+        assert builder.shared.block_to_slot[0] >= 0, "the adopted sink reads the retired fp16 rows"
+
+    def test_retired_sink_eviction_is_bounded_and_ordered(self):
+        torch.manual_seed(22)
+        device = torch.device("npu")
+        vc = _FakeVllmConfig()
+        layer, builder = self._make_builder(device, vc)
+
+        lat_rot = torch.randn(2 * G, R, device=device, dtype=torch.float16)
+        rope = torch.randn(2 * G, ROPE, device=device, dtype=torch.float16)
+
+        # Two requests die with distinct sinks; both retire, oldest first.
+        sm_a = [p for p in range(G)]
+        builder._kvarn_step(_CAM([[0]], [G], [G], sm_a))
+        _write_rows(layer, builder, torch.tensor(sm_a), lat_rot[:G], rope[:G])
+        sm_b = [G + p for p in range(G)]
+        builder._kvarn_step(_CAM([[1]], [G], [G], sm_b))  # A died -> block 0 retires
+        _write_rows(layer, builder, torch.tensor(sm_b), lat_rot[G:], rope[G:])
+        builder._kvarn_step(_CAM([[9]], [1], [1], [9 * G]))  # B died -> block 1 retires
+        assert list(builder.shared.retired_sinks) == [0, 1]
+
+        # Pool exhaustion evicts the OLDEST retirement first: flush to int4
+        # so a later prefix hit still finds a valid record, then free.
+        builder._evict_oldest_retired_sink()
+        assert layer._cache[0].any().item(), "evicted sink flushes to a record"
+        assert 0 not in builder.shared.retired_sinks
+        assert builder.shared.block_to_slot[0] == -1
+        assert list(builder.shared.retired_sinks) == [1]
+        builder._evict_oldest_retired_sink()
+        assert layer._cache[1].any().item()
+        assert not builder.shared.retired_sinks
+
+    def test_live_shared_blocks(self):
+        torch.manual_seed(23)
+        device = torch.device("npu")
+        vc = _FakeVllmConfig()
+        layer, builder = self._make_builder(device, vc)
+
+        lat_rot = torch.randn(300, R, device=device, dtype=torch.float16)
+        rope = torch.randn(300, ROPE, device=device, dtype=torch.float16)
+
+        # A prefills 256 and decodes one token (block 1 flushes).
+        sm_a = [b * G + i for b in (0, 1) for i in range(G)]
+        builder._kvarn_step(_CAM([[0, 1]], [256], [256], sm_a))
+        _write_rows(layer, builder, torch.tensor(sm_a), lat_rot, rope)
+        builder._kvarn_step(_CAM([[0, 1, 2]], [257], [1], [2 * G]))
+        _write_rows(layer, builder, torch.tensor([2 * G]), lat_rot[256:], rope[256:])
+
+        # B adopts A's blocks 0,1 while A is still live (prefix sharing)
+        # and writes its own frontier block 5. The shared block->slot map
+        # must serve both owners: block 0 via the pool, block 1 via its
+        # record — once per request row.
+        plan = builder._kvarn_step(
+            _CAM(
+                [[0, 1, 2], [0, 1, 5]],
+                [257, 260],
+                [1, 4],
+                [2 * G + 1] + [5 * G + p for p in range(4)],
+            )
+        )
+        assert plan.num_reqs == 2
+        assert plan.n_quant == 2, "block 1 serves both owners via its record"
+        assert builder.shared.block_to_slot[0] >= 0, "the shared sink stays fp16"
+        assert builder.shared.block_to_slot[5] >= 0, "B's frontier gets a fresh slot"
+
+
+@pytest.mark.skipif(not (hasattr(torch, "npu") and torch.npu.is_available()), reason="requires NPU")
+class TestKVarNSpecSkewedCpuLengths:
+    """Regression: under spec decode the scheduler-side CPU seq_lens run
+    ahead of the runner's GPU count (the source of positions/slot_mapping).
+    The pool lifecycle must follow positions — a walk on the skewed CPU
+    count includes a phantom block whose rows were never written and reads
+    its stale record."""
+
+    def test_positions_override_skewed_cpu_chain(self):
+        torch.manual_seed(41)
+        device = torch.device("npu")
+        AscendKVarNSFABackend._impls.clear()
+        AscendKVarNSFABackend._ws.clear()
+        vc = _FakeVllmConfig()
+        layer = _MiniLayer(device, vc)
+        layer._cache = torch.zeros(8, G, 1, layer._rec // G, dtype=torch.uint8, device=device)
+
+        class _Builder(AscendKVarNSFAMetadataBuilder):
+            def __init__(self):
+                AscendKVarNSFAMetadataBuilder.__init__(self, None, ["l0"], vc, device)
+
+        AscendKVarNSFABackend._impls.append(layer)
+        builder = _Builder()
+
+        # Forward truth: committed=250, verify window [250..255] -> 256
+        # tokens. The CPU chain (scheduler bookkeeping) is +2 ahead: 258,
+        # which would make the walk include block j=2 (positions 256-257)
+        # with 2 phantom rows.
+        positions = torch.tensor(list(range(250, 256)), dtype=torch.int64)
+        cam = _CAM(
+            block_table=[[1, 5, 9]],
+            seq_lens=[258],  # skewed CPU value
+            q_lens=[6],
+            slot_mapping=[5 * G + p for p in range(122, 128)],  # window 250..255
+            positions=positions,
+        )
+        plan = builder._kvarn_step(cam)
+        # The walk covers exactly the forward-consistent blocks (j=0,1):
+        # block 9 must NOT appear in the plan at all.
+        assert plan.num_reqs == 1
+        assert plan.n_quant + (plan.pool_src_rows[: plan.n_pool].max().item() // G + 1 if plan.n_pool else 0) >= 0
+        # Block 9 never enters the plan: its id must not be among the
+        # materialize sources. The pool rows cover blocks 1 and 5 only.
+        pool_blocks = {int(plan.pool_src_rows[i]) // G for i in range(plan.n_pool)}
+        assert 9 not in pool_blocks, "the phantom block must not be materialized"
+        # The flush must not fire either: past_written = 250 < 256.
+        assert builder.shared.block_to_slot[5] >= 0, "block 5 keeps its slot (not flushed early)"

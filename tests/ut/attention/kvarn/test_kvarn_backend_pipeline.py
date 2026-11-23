@@ -37,6 +37,11 @@ class _FakeCAM:
     query_start_loc_cpu: torch.Tensor
     causal: bool = True
     attn_state: Any = None
+    # The builder's fallback chain reads these before seq_lens_cpu /
+    # query_start_loc_cpu (None in async scheduling mode); None selects the
+    # primary fields here.
+    _seq_lens_cpu: torch.Tensor | None = None
+    query_start_loc: torch.Tensor | None = None
 
 
 @dataclass

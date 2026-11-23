@@ -117,11 +117,7 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     @property
     def uses_packed_sfa_main_cache(self) -> bool:
         """Whether the SFA main cache is stored in one packed tensor."""
-        return (
-            self.cache_sparse_sfa_c8
-            or self.cache_sparse_sfa_turboquant
-            or self.cache_sparse_sfa_kvarn
-        )
+        return self.cache_sparse_sfa_c8 or self.cache_sparse_sfa_turboquant or self.cache_sparse_sfa_kvarn
 
     @property
     def real_page_size_bytes(self) -> int:
@@ -148,6 +144,12 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
                 spec.scale_dtype,
                 spec.cache_sparse_sfa_c8,
                 spec.cache_sparse_sfa_turboquant,
+                # A packed uint8 KVarN record cache and a plain bf16 latent
+                # cache are different physical layouts: without this key a
+                # spec-decode draft layer kept bf16 merges into the target
+                # group, adopts the target's uint8 spec, and its stock impl
+                # rejects the record tensor (MlaPrologV3 dtype error).
+                spec.cache_sparse_sfa_kvarn,
                 spec.store_on_host,
                 spec.alignment,
                 get_kv_cache_compression_ratio(spec),
@@ -171,6 +173,7 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
             alignment=first_spec.alignment,
             cache_sparse_sfa_c8=first_spec.cache_sparse_sfa_c8,
             cache_sparse_sfa_turboquant=first_spec.cache_sparse_sfa_turboquant,
+            cache_sparse_sfa_kvarn=first_spec.cache_sparse_sfa_kvarn,
             store_on_host=first_spec.store_on_host,
             indexes_kv_by_block_stride=first_spec.indexes_kv_by_block_stride,
         )
@@ -400,8 +403,7 @@ class AscendKVarNFullAttentionSpec(FullAttentionSpec):
         (and with them the compressed page size), so preserve them here.
         """
         assert all(isinstance(spec, cls) for spec in specs), (
-            "All attention layers in the same KV cache group must be "
-            "AscendKVarNFullAttentionSpec."
+            "All attention layers in the same KV cache group must be AscendKVarNFullAttentionSpec."
         )
         first = specs[0]
         for spec in specs[1:]:
@@ -414,9 +416,7 @@ class AscendKVarNFullAttentionSpec(FullAttentionSpec):
                 or spec.tokens_per_state != first.tokens_per_state
                 or spec.cache_dtype_str != first.cache_dtype_str
             ):
-                raise ValueError(
-                    "All KVarN attention layers in the same KV cache group "
-                    "must have identical specs.")
+                raise ValueError("All KVarN attention layers in the same KV cache group must have identical specs.")
         return first
 
     def is_uniform_with_collection(self, kv_cache_specs: dict[str, KVCacheSpec]) -> bool:

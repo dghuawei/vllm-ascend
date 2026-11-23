@@ -280,14 +280,13 @@ from vllm_ascend.core.kv_cache_interface import (
     get_storage_block_size,
     requires_padded_page_layout,
 )
-from vllm_ascend.quantization.methods.kv_cache.kvarn import is_kvarn
-from vllm_ascend.quantization.methods.kv_cache.kvarn.mla import (
-    KVARN_MLA_CACHE_DTYPES,
-    KVARN_MLA_PRESETS,
-)
 from vllm_ascend.core.profiling_chunk_predictor import (
     _finish_profiling_chunk_timing,
     _start_profiling_chunk_timing,
+)
+from vllm_ascend.quantization.methods.kv_cache.kvarn import is_kvarn
+from vllm_ascend.quantization.methods.kv_cache.kvarn.mla import (
+    KVARN_MLA_CACHE_DTYPES,
 )
 
 v41_metadata_builder_type: type[AscendDSAV41MetadataBuilder] = AscendDSAV41MetadataBuilder
@@ -4684,6 +4683,25 @@ class NPUModelRunner(GPUModelRunner):
             assert isinstance(self.drafter, AscendExtractHiddenStatesProposer)
             self.drafter.validate_same_kv_cache_group(kv_cache_config)
 
+        if self.drafter is not None:
+            # Startup diagnostic: the draft layers' bound cache dtypes must
+            # match their (bf16) specs; a uint8 binding under a KVarN engine
+            # means the planner grouped the draft with the target's packed
+            # record cache and the fused draft preprocess will reject it.
+            for name in sorted(getattr(self.drafter, "_draft_attn_layer_names", ())):
+                layer = self.compilation_config.static_forward_context.get(name)
+                bound = getattr(layer, "kv_cache", None)
+                if isinstance(bound, (list, tuple)):
+                    dtypes = tuple(t.dtype for t in bound)
+                else:
+                    dtypes = getattr(bound, "dtype", None)
+                logger.info(
+                    "Draft layer %s: impl=%s bound kv_cache dtype=%s",
+                    name,
+                    type(getattr(layer, "impl", None)).__name__,
+                    dtypes,
+                )
+
         if self.sparse_kv_offload_enabled:
             assert self.sparse_kv_offload_manager is not None
             self.sparse_kv_offload_manager.register_kv_caches(kv_caches)
@@ -6263,19 +6281,23 @@ class NPUModelRunner(GPUModelRunner):
                     cache_sparse_sfa_turboquant = bool(
                         getattr(impl, "enable_sparse_sfa_turboquant", False)
                     )
-                    cache_dtype = self.vllm_config.cache_config.cache_dtype
-                    cache_sparse_sfa_kvarn = isinstance(cache_dtype, str) and (
-                        cache_dtype in KVARN_MLA_CACHE_DTYPES)
+                    # KVarN typing follows the layer's own impl, not the
+                    # engine-wide cache dtype: a spec-decode draft layer kept
+                    # bf16 (speculative_config.kv_cache_dtype="auto") must
+                    # get a plain bf16 spec even under a kvarn engine.
+                    cache_sparse_sfa_kvarn = bool(
+                        getattr(impl, "enable_sparse_sfa_kvarn", False)
+                    )
                     if cache_sparse_sfa_kvarn:
                         from vllm_ascend.quantization.methods.kv_cache.kvarn.mla import (
                             kvarn_mla_tile_layout,
                         )
 
                         head_size = kvarn_mla_tile_layout(
-                            self.model_config.hf_text_config.kv_lora_rank,
-                            self.model_config.hf_text_config.qk_rope_head_dim,
-                            KVARN_MLA_PRESETS[cache_dtype]["group"],
-                            KVARN_MLA_PRESETS[cache_dtype]["bits"],
+                            impl.kv_lora_rank,
+                            impl.qk_rope_head_dim,
+                            impl._kvarn_group,
+                            impl._kvarn_bits,
                         )[6]
                         dtype = torch.uint8
                     elif cache_sparse_sfa_turboquant:
@@ -6295,25 +6317,61 @@ class NPUModelRunner(GPUModelRunner):
                             self.model_config.hf_text_config.kv_lora_rank
                             + self.model_config.hf_text_config.qk_rope_head_dim
                         )
-                        dtype = self.kv_cache_dtype
+                        # The plain-latent layout's dtype is the MODEL dtype,
+                        # not the engine-wide kv_cache_dtype: under a KVarN
+                        # engine the latter resolves to uint8 (the packed
+                        # record dtype) and would type a bf16 latent layer
+                        # (the spec-decode draft) as a record cache its stock
+                        # impl cannot run. Mirrors the indexer spec branch,
+                        # which already uses self.dtype for the plain case.
+                        dtype = self.dtype
                     # Preserve model-specific layout markers (e.g. glm5_next's
                     # hybrid kpool grouping needs model_version /
                     # indexes_kv_by_block_stride) that the model publishes on
                     # the attention layer itself.
                     model_version = getattr(attn_module, "model_version", None)
                     indexes_kv_by_block_stride = bool(getattr(attn_module, "indexes_kv_by_block_stride", False))
+                    cache_dtype_str = self.vllm_config.cache_config.cache_dtype
+                    if not cache_sparse_sfa_kvarn and isinstance(cache_dtype_str, str) and (
+                        cache_dtype_str in KVARN_MLA_CACHE_DTYPES
+                    ):
+                        # bf16 layer (the spec-decode draft) under a kvarn
+                        # engine: don't advertise the engine-wide kvarn dtype.
+                        cache_dtype_str = "auto"
+                    logger.info(
+                        "KV cache spec: %s impl=%s kvarn=%s c8=%s tq=%s dtype=%s head_size=%d",
+                        layer_name,
+                        type(impl).__name__,
+                        cache_sparse_sfa_kvarn,
+                        cache_sparse_sfa_c8,
+                        cache_sparse_sfa_turboquant,
+                        dtype,
+                        head_size,
+                    )
                     kv_cache_spec[layer_name] = AscendMLAAttentionSpec(
                         block_size=self.block_size,
                         num_kv_heads=1,
                         head_size=head_size,
                         dtype=dtype,
-                        cache_dtype_str=self.vllm_config.cache_config.cache_dtype,
+                        cache_dtype_str=cache_dtype_str,
                         cache_sparse_sfa_c8=cache_sparse_sfa_c8,
                         cache_sparse_sfa_turboquant=cache_sparse_sfa_turboquant,
                         cache_sparse_sfa_kvarn=cache_sparse_sfa_kvarn,
                         store_on_host=self.sparse_kv_offload_enabled,
                         model_version=model_version,
                         indexes_kv_by_block_stride=indexes_kv_by_block_stride,
+                        # Parity with the non-sparse branch: the layer
+                        # declares this marker, and the spec merge assert
+                        # keys on it to keep non-causal multi-token draft
+                        # layers out of causal target groups. The sparse
+                        # branch used to drop it, so a draft that declares
+                        # it (e.g. dspark) would silently merge into the
+                        # target group. GLM-5.3's DeepSeek-MTP draft leaves
+                        # it False — for kvarn engines the merge-layout
+                        # kvarn flag is the operative separator.
+                        non_causal_multi_token_decode=bool(
+                            getattr(attn_module, "non_causal_multi_token_decode", False)
+                        ),
                     )
                 elif spec := attn_module.get_kv_cache_spec(self.vllm_config):
                     if getattr(attn_module.impl, "fa_quant_layer", False):

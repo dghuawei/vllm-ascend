@@ -77,9 +77,23 @@ class _KVarNSharedState:
         self.block_to_slot = torch.full((self.capacity,), -1, dtype=torch.int64)
         self.sinks = torch.zeros(self.capacity, dtype=torch.bool)
         self.slot_block: list[int] = []
-        self.slot_fill: list[int] = []
         self.free_slots: list[int] = []
         self.num_slots = 0
+        # Post-step row count per slot-holding block (how full the block is
+        # once this step's scheduled writes land). The reclaim consults it
+        # when the owner is gone from every block table (finished or
+        # preempted): complete blocks are flushed/retired, partial ones
+        # discarded. Keyed by block id and popped on every free, so a
+        # recycled id never inherits its dead owner's watermark.
+        self.block_fill: dict[int, int] = {}
+        # Complete sink blocks of dead requests, kept fp16-resident so a
+        # prefix-cache hit re-adopts them byte-identically. blk -> slot;
+        # insertion order is age (evict-oldest on pool exhaustion).
+        self.retired_sinks: dict[int, int] = {}
+
+    def live_slots(self) -> int:
+        """Slots currently held (allocated but not on the free list)."""
+        return self.num_slots - len(self.free_slots)
 
     def ensure_blocks(self, num_blocks: int) -> None:
         if num_blocks <= self.capacity:
@@ -101,7 +115,6 @@ class _KVarNSharedState:
         slot = self.num_slots
         self.num_slots += 1
         self.slot_block.append(-1)
-        self.slot_fill.append(0)
         return slot
 
     def free_slot(self, slot: int) -> None:
@@ -109,8 +122,9 @@ class _KVarNSharedState:
         if blk >= 0:
             self.block_to_slot[blk] = -1
             self.sinks[blk] = False
+            self.block_fill.pop(blk, None)
+            self.retired_sinks.pop(blk, None)
         self.slot_block[slot] = -1
-        self.slot_fill[slot] = 0
         self.free_slots.append(slot)
 
 
@@ -292,9 +306,11 @@ class AscendKVarNMetadataBuilder(AttentionMetadataBuilder):
     """Per-group metadata builder owning the pool lifecycle.
 
     ``build`` runs eagerly every step (enforce-eager MVP) and performs, in
-    order: reclaim dead blocks, mark sinks, pre-assign slots for incoming
-    blocks, flush completed tiles across every layer, account this step's
-    pending tokens, then emit the read/write plans.
+    order: reclaim dead blocks (flushing complete ones so a prefix-cache
+    hit finds a valid record, retiring complete sinks, discarding
+    partials), clear-then-mark sinks, pre-assign slots for incoming
+    blocks, flush completed tiles across every layer (ground-truth
+    completeness from the block table), then emit the read/write plans.
     """
 
     _cudagraph_support = AttentionCGSupport.NEVER
@@ -344,6 +360,25 @@ class AscendKVarNMetadataBuilder(AttentionMetadataBuilder):
             self.shared.ensure_blocks(min_blocks)
         return self.shared
 
+    def _flush_slots(self, slots: list[int], blocks: list[int]) -> None:
+        """Flush completed tiles for every layer of this engine."""
+        impls = [i for i in self.engine_impls() if i._cache is not None]
+        if impls:
+            impls[0].flush_slots(slots, blocks, impls)
+
+    def _evict_oldest_retired_sink(self) -> None:
+        """Flush the oldest retired sink to int4 and free its slot.
+
+        Bounded retention: a later prefix-cache hit still finds a valid
+        record (just no longer the fp16 original).
+        """
+        if not self.shared.retired_sinks:
+            return
+        blk, slot = next(iter(self.shared.retired_sinks.items()))
+        del self.shared.retired_sinks[blk]
+        self._flush_slots([slot], [blk])
+        self.shared.free_slot(slot)
+
     def build(self, common_prefix_len: int = 0, common_attn_metadata=None, **_):
         cam = common_attn_metadata
         cfg = self.cfg
@@ -352,8 +387,19 @@ class AscendKVarNMetadataBuilder(AttentionMetadataBuilder):
         num_tokens = cam.num_input_tokens
 
         block_table = cam.block_table_tensor.cpu()
-        seq_lens = cam.seq_lens_cpu[:num_reqs].tolist()
-        q_lens = (cam.query_start_loc_cpu[1:] - cam.query_start_loc_cpu[:-1]).tolist()[:num_reqs]
+        # Prefer _seq_lens_cpu (always available) over seq_lens_cpu (None in
+        # async scheduling mode) — the same fallback chain as the SFA path.
+        if cam._seq_lens_cpu is not None:
+            seq_lens_cpu = cam._seq_lens_cpu[:num_reqs]
+        elif cam.seq_lens_cpu is not None:
+            seq_lens_cpu = cam.seq_lens_cpu[:num_reqs]
+        else:
+            seq_lens_cpu = cam.seq_lens[:num_reqs].to("cpu")
+        seq_lens = seq_lens_cpu.tolist()
+        qsl_cpu = cam.query_start_loc_cpu
+        if qsl_cpu is None:
+            qsl_cpu = cam.query_start_loc[: num_reqs + 1].to("cpu")
+        q_lens = (qsl_cpu[1:] - qsl_cpu[:-1]).tolist()[:num_reqs]
         slot_mapping = (
             cam.slot_mapping.cpu()[:num_tokens] if cam.slot_mapping is not None else torch.empty(0, dtype=torch.int64)
         )
@@ -361,21 +407,53 @@ class AscendKVarNMetadataBuilder(AttentionMetadataBuilder):
         n_blocks_per_req = [(s + group - 1) // group for s in seq_lens]
         max_block_id = max((int(block_table[b, n - 1]) for b, n in enumerate(n_blocks_per_req) if n), default=0)
         shared = self._shared_state(max_block_id + 1)
+        # Resolve engine impls on the first build so wanted_pool_slots is
+        # set BEFORE the first forward allocates the pools (a later raise
+        # would force a regrow; _ensure_pool preserves rows, but the pool
+        # should simply never need to grow mid-flight).
+        self.engine_impls()
 
         # 1) reclaim slots of blocks no longer referenced by any request
+        # (finished or preempted owners). A COMPLETE block is flushed first —
+        # vLLM's prefix cache may hand it to a future request, which must
+        # find a valid record (a plain discard would leave the previous
+        # occupant's stale bytes for the cache hit to read). A COMPLETE sink
+        # is RETIRED instead: it stays fp16-resident so a prefix-cache hit
+        # re-adopts it byte-identically; eviction (flush to int4) happens on
+        # pool exhaustion, oldest first. A PARTIAL block is safe to discard:
+        # vLLM never prefix-caches partial blocks.
         active_blocks = set()
         for b, n in enumerate(n_blocks_per_req):
             if n:
                 active_blocks.update(block_table[b, :n].tolist())
+        reclaim_flush_slots: list[int] = []
+        reclaim_flush_blocks: list[int] = []
         for slot in range(shared.num_slots):
             blk = shared.slot_block[slot]
-            if blk >= 0 and blk not in active_blocks:
+            if blk < 0 or blk in active_blocks or blk in shared.retired_sinks:
+                continue
+            if shared.block_fill.get(blk, 0) >= group:
+                if bool(shared.sinks[blk]):
+                    shared.retired_sinks[blk] = slot
+                else:
+                    reclaim_flush_slots.append(slot)
+                    reclaim_flush_blocks.append(blk)
+            else:
+                shared.free_slot(slot)
+        if reclaim_flush_slots:
+            self._flush_slots(reclaim_flush_slots, reclaim_flush_blocks)
+            for slot in reclaim_flush_slots:
                 shared.free_slot(slot)
 
-        # 2) mark the sink (first) block of every live request
+        # 2) mark the sink (first) block of every live request — clear-then-
+        # mark over the active blocks, so an id recycled into an interior
+        # position never inherits its dead owner's pin (a stale pin would
+        # both exclude the block from flush and wrongly retire it at death).
+        for b, n in enumerate(n_blocks_per_req):
+            for j in range(n):
+                shared.sinks[int(block_table[b, j])] = False
         for b, n in enumerate(n_blocks_per_req):
             if n:
-                shared.ensure_blocks(int(block_table[b, 0]) + 1)
                 shared.sinks[int(block_table[b, 0])] = True
 
         # 3) pre-assign pool slots for blocks receiving tokens this step
@@ -383,34 +461,60 @@ class AscendKVarNMetadataBuilder(AttentionMetadataBuilder):
         need_slots = {sm // group for sm in valid_slots}
         for blk in need_slots:
             shared.ensure_blocks(blk + 1)
+            if blk in shared.retired_sinks:
+                # The block id was recycled to a new writer (its hash was
+                # evicted at reallocation): retirement ends here — a stale
+                # retirement must not let a later evict-oldest flush this
+                # slot's NEW partial rows underneath the live owner. The
+                # slot transfers cleanly; only written positions are ever
+                # read or flushed.
+                del shared.retired_sinks[blk]
             if shared.block_to_slot[blk].item() < 0:
+                if shared.live_slots() >= self.pool_slots_cap:
+                    # Pool exhausted: evict the oldest retired sink (flush
+                    # to int4 so a later prefix hit still finds a valid
+                    # record) before giving up.
+                    self._evict_oldest_retired_sink()
+                if shared.live_slots() >= self.pool_slots_cap:
+                    raise RuntimeError(
+                        f"KVarN pool slot overflow: live_slots={shared.live_slots()} "
+                        f">= pool_slots_cap={self.pool_slots_cap}. "
+                        "Increase the fp16 tail-pool budget (KVARN pool sizing)."
+                    )
                 slot = shared.alloc_slot()
                 shared.slot_block[slot] = blk
-                shared.slot_fill[slot] = 0
                 shared.block_to_slot[blk] = slot
 
-        # 4) flush tiles completed by previous steps (skip sink blocks)
-        flush_slots, flush_blocks = [], []
-        for slot in range(shared.num_slots):
-            blk = shared.slot_block[slot]
-            if blk >= 0 and shared.slot_fill[slot] >= group and not bool(shared.sinks[blk]):
-                flush_slots.append(slot)
-                flush_blocks.append(blk)
+        # 4) flush tiles completed by PAST steps (skip sink blocks).
+        # Completeness is ground truth from the block table — a block is
+        # complete iff its request wrote all group rows before this step,
+        # (j+1)*group <= seq_len - q_len — the same derivation as the SFA
+        # path. The previous accumulated slot_fill counter could not tell
+        # owners of a recycled block id apart: across an idle gap no build
+        # runs to reclaim the dead owner's slot, the new owner adopted the
+        # stale counter, and the summed count flushed the new owner's
+        # PARTIAL block mid-fill.
+        past_written = [s - q for s, q in zip(seq_lens, q_lens)]
+        flush_slots: list[int] = []
+        flush_blocks: list[int] = []
+        flush_seen: set[int] = set()
+        for b, n in enumerate(n_blocks_per_req):
+            for j in range(n):
+                blk = int(block_table[b, j])
+                slot = int(shared.block_to_slot[blk])
+                if (
+                    slot >= 0
+                    and blk not in flush_seen
+                    and not bool(shared.sinks[blk])
+                    and past_written[b] >= (j + 1) * group
+                ):
+                    flush_seen.add(blk)
+                    flush_slots.append(slot)
+                    flush_blocks.append(blk)
         if flush_slots:
-            impls = [i for i in AscendKVarNBackend._impls if i._cache is not None]
-            if impls:
-                impls[0].flush_slots(flush_slots, flush_blocks, impls)
+            self._flush_slots(flush_slots, flush_blocks)
             for slot in flush_slots:
-                blk = shared.slot_block[slot]
-                shared.block_to_slot[blk] = -1
-                shared.slot_block[slot] = -1
-                shared.slot_fill[slot] = 0
-                shared.free_slots.append(slot)
-
-        # 5) account this step's incoming tokens per slot
-        for sm in valid_slots:
-            slot = int(shared.block_to_slot[sm // group])
-            shared.slot_fill[slot] += 1
+                shared.free_slot(slot)
 
         # 6) write plan for this step's new tokens
         dev = self.device
@@ -424,7 +528,12 @@ class AscendKVarNMetadataBuilder(AttentionMetadataBuilder):
         else:
             write_slots = write_pos = write_valid = torch.empty(0, dtype=torch.int64, device=dev)
 
-        # 7) read (materialize) plan over each request's full sequence
+        # 7) read (materialize) plan over each request's full sequence.
+        # Also record the post-step fill watermark for every slot-holding
+        # block (seq_lens include this step's scheduled window, so rem is
+        # the fill AFTER the forward lands): the reclaim consults it when
+        # the owner is gone from every block table — complete blocks are
+        # flushed/retired, partial ones discarded.
         pool_src: list[int] = []
         pool_dst: list[int] = []
         quant_blocks: list[int] = []
@@ -438,6 +547,7 @@ class AscendKVarNMetadataBuilder(AttentionMetadataBuilder):
                 slot = int(shared.block_to_slot[blk])
                 rem = min(group, seq_lens[b] - j * group)
                 if slot >= 0:
+                    shared.block_fill[blk] = rem
                     base = slot * group
                     pool_src.extend(range(base, base + rem))
                     pool_dst.extend(range(row, row + rem))
@@ -581,10 +691,19 @@ class AscendKVarNImpl(AttentionImpl):
         need = self.wanted_pool_slots or 8
         if self._K_pool is not None and self._pool_slots >= need:
             return
+        # Growth must preserve live rows: wanted_pool_slots can rise after
+        # forwards have already written the pool (the builder resolves
+        # engine impls lazily), and a fresh-zeros realloc would wipe every
+        # unflushed block.
         grow = max(need, self._pool_slots)
         G, D, Hk = self.cfg.group, self.head_size, self.num_kv_heads
-        self._K_pool = torch.zeros(grow, G, Hk, D, dtype=torch.float16, device=device)
-        self._V_pool = torch.zeros(grow, G, Hk, D, dtype=torch.float16, device=device)
+        new_k = torch.zeros(grow, G, Hk, D, dtype=torch.float16, device=device)
+        new_v = torch.zeros(grow, G, Hk, D, dtype=torch.float16, device=device)
+        if self._K_pool is not None:
+            new_k[: self._pool_slots] = self._K_pool
+            new_v[: self._pool_slots] = self._V_pool
+        self._K_pool = new_k
+        self._V_pool = new_v
         self._pool_slots = grow
 
     def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:

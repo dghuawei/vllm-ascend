@@ -401,11 +401,13 @@ _ASSUMED_DEVICE_BYTES = 64 << 30
 def validate_kvarn(vllm_config) -> None:
     """Validate/normalize the engine config for KVarN KV-cache quantization.
 
-    Called from ``NPUPlatform.check_and_update_config``. Applies the MVP
-    constraints of the materialize path: eager execution (the metadata
-    builder mutates pool state between steps), no prefix caching (shared
-    blocks would bypass the per-request pool accounting), and no
-    speculative decoding.
+    Called from ``NPUPlatform.check_and_update_config``. Applies the
+    constraints of the materialize path: the dense-GQA path requires eager
+    execution (the metadata builder mutates pool state between steps) and
+    no speculative decoding; the MLA/SFA path supports full graph capture
+    and MTP/ngram speculative decoding (draft kept bf16). Both paths
+    support prefix caching (flush-on-reclaim + retired sinks in the
+    builders) with block-granular hash boundaries only.
     """
     from vllm_ascend.quantization.methods.kv_cache.kvarn.mla import KVARN_MLA_PRESETS
 
@@ -417,8 +419,7 @@ def validate_kvarn(vllm_config) -> None:
 
     if is_mla_dtype:
         if not vllm_config.model_config.use_mla:
-            raise ValueError(f"KVarN dtype {cache_dtype!r} quantizes the MLA latent and "
-                "requires an MLA model.")
+            raise ValueError(f"KVarN dtype {cache_dtype!r} quantizes the MLA latent and requires an MLA model.")
         from vllm_ascend.utils import model_uses_sfa_sparse
 
         if not model_uses_sfa_sparse(vllm_config.model_config):
@@ -440,8 +441,44 @@ def validate_kvarn(vllm_config) -> None:
                 f"KVarN dtype {cache_dtype!r} requires --block-size {group}, got {cache_config.block_size}."
             )
 
-    if vllm_config.speculative_config is not None:
-        raise ValueError("KVarN on Ascend does not yet support speculative decoding.")
+    spec = vllm_config.speculative_config
+    if spec is not None:
+        if not is_mla_dtype:
+            raise ValueError("KVarN dense-GQA path on Ascend does not support speculative decoding.")
+        if spec.method not in ("mtp", "ngram"):
+            raise ValueError(
+                "KVarN MLA on Ascend supports speculative decoding methods "
+                f"'mtp' (deepseek_mtp-style) and 'ngram'; got {spec.method!r}."
+            )
+        draft_hf = getattr(getattr(spec, "draft_model_config", None), "hf_config", None)
+        if getattr(draft_hf, "model_type", None) == "glm5_next_mtp":
+            raise ValueError(
+                "KVarN MLA with the GLM5-Next multi-KV-cache-group MTP "
+                "proposer is not yet validated; use a deepseek_mtp-style "
+                "checkpoint."
+            )
+        if spec.method == "mtp":
+            # The draft MTP layer must stay on the stock bf16 path: its impls
+            # are built under the draft VllmConfig and never bind to the
+            # KVarN builder's identity-matched registry.
+            # speculative_config.kv_cache_dtype is the upstream switch
+            # (_create_draft_vllm_config copies it into the draft
+            # cache_config).
+            if spec.kv_cache_dtype is None:
+                spec.kv_cache_dtype = "auto"
+                from vllm.logger import logger as _logger
+
+                _logger.info(
+                    "KVarN MLA + MTP: draft KV cache forced to 'auto' (bf16) "
+                    "via speculative_config.kv_cache_dtype; the draft layer "
+                    "is not KVarN-quantized."
+                )
+            elif spec.kv_cache_dtype != "auto":
+                raise ValueError(
+                    "KVarN MLA on Ascend requires the draft KV cache to stay "
+                    "bf16; set speculative_config.kv_cache_dtype to 'auto' "
+                    f"(got {spec.kv_cache_dtype!r})."
+                )
 
     torchair_cfg = (vllm_config.additional_config or {}).get("torchair_graph_config", {})
     if isinstance(torchair_cfg, dict) and torchair_cfg.get("enabled"):
@@ -456,9 +493,7 @@ def validate_kvarn(vllm_config) -> None:
             # supported; piecewise compilation also stays available.
             from vllm.logger import logger as _logger
 
-            _logger.info(
-                "KVarN MLA on Ascend: graph capture supported (UNIFORM_BATCH)."
-            )
+            _logger.info("KVarN MLA on Ascend: graph capture supported (UNIFORM_BATCH).")
         else:
             vllm_config.model_config.enforce_eager = True
             from vllm.logger import logger as _logger
@@ -469,13 +504,18 @@ def validate_kvarn(vllm_config) -> None:
             )
 
     if cache_config.enable_prefix_caching:
-        cache_config.enable_prefix_caching = False
-        from vllm.logger import logger as _logger
-
-        _logger.info(
-            "KVarN KV cache on Ascend does not yet support prefix caching; "
-            "disabling cache_config.enable_prefix_caching."
-        )
+        # KVarN records are block-granular (one tile per group == block_size
+        # tokens) and the fp16 tail pool is per-block: a prefix-cache hit
+        # landing INSIDE a physical block would copy-on-write stale record
+        # bytes with no pool rows to back them. Hash boundaries must
+        # therefore coincide with whole blocks.
+        pmu = cache_config.prefix_match_unit
+        if pmu is not None and (pmu < group or pmu % group != 0):
+            raise ValueError(
+                f"KVarN dtype {cache_dtype!r} requires prefix_match_unit to be "
+                f"a multiple of the block size {group} (got {pmu}); sub-block "
+                "prefix hits would copy-on-write partial tile records."
+            )
 
     if is_mla_dtype:
         # The MLA latent pool is tiny (one shared latent head); the

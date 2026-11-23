@@ -32,6 +32,7 @@ from vllm.triton_utils import HAS_TRITON, triton
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.attention.backends.utils import CommonAttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
@@ -130,6 +131,43 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                 required_size,
                 device=self.arange.device,
                 dtype=self.arange.dtype,
+            )
+
+    def initialize_attn_backend(
+        self, kv_cache_config: KVCacheConfig, kernel_block_sizes: list[int] | None = None
+    ) -> None:
+        super().initialize_attn_backend(kv_cache_config, kernel_block_sizes)
+        # KVarN draft layers are not supported: draft impls are built under
+        # the draft VllmConfig and never bind to the KVarN builder's
+        # identity-matched registry. validate_kvarn keeps the draft cache
+        # bf16 (speculative_config.kv_cache_dtype="auto"); fail loudly if a
+        # future config path slips a KVarN backend into a draft group.
+        from vllm_ascend.attention.kvarn_sfa_v1 import AscendKVarNSFABackend
+        from vllm_ascend.attention.kvarn_v1 import AscendKVarNBackend
+
+        planned = {name for g in kv_cache_config.kv_cache_groups for name in g.layer_names}
+        missing = sorted(set(self._draft_attn_layer_names) - planned)
+        if missing:
+            logger.warning(
+                "Draft attention layers missing from the planned KV cache "
+                "groups (their kv_cache will never be bound): %s",
+                missing,
+            )
+        for group in self.draft_attn_groups:
+            spec = getattr(group, "kv_cache_spec", None)
+            logger.info(
+                "Draft attn group: backend=%s layers=%s spec=%s dtype=%s",
+                getattr(group.backend, "__name__", type(group.backend).__name__),
+                group.layer_names,
+                type(spec).__name__,
+                getattr(spec, "dtype", None),
+            )
+            # group.backend is the backend CLASS (get_attn_backend returns
+            # the class), so the guard is subclass-based, not isinstance.
+            assert not issubclass(group.backend, AscendKVarNSFABackend | AscendKVarNBackend), (
+                f"Draft attention group must not use the {group.backend.__name__} "
+                "backend; keep speculative_config.kv_cache_dtype='auto' under a "
+                "KVarN engine."
             )
 
     def _create_draft_vllm_config(self) -> VllmConfig:

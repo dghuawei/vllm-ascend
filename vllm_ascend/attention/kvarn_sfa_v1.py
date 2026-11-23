@@ -220,9 +220,13 @@ class AscendKVarNSFAMetadataBuilder(AttentionMetadataBuilder):
         # The pool must hold TWO steps' worth of write blocks: blocks written
         # this step plus blocks completed last step, which are only flushed
         # at the next build (one-step flush lag). Add per-request partial
-        # decode blocks and fp16 sink blocks, plus margin.
+        # decode blocks and fp16 sink blocks, plus margin. Retired sinks
+        # (complete sinks of dead requests, kept fp16 so prefix-cache hits
+        # re-adopt them byte-identically) are bounded by evict-oldest on
+        # exhaustion; the extra max_num_seqs term gives them headroom so
+        # hits don't evict immediately.
         self.pool_slots_cap = max(
-            2 * ((sched.max_num_batched_tokens + self.group - 1) // self.group) + 2 * sched.max_num_seqs + 8,
+            2 * ((sched.max_num_batched_tokens + self.group - 1) // self.group) + 3 * sched.max_num_seqs + 8,
             64,
         )
         # KVARN_MLA_WS_BLOCKS caps the materialize capacity (max packed
@@ -395,6 +399,19 @@ class AscendKVarNSFAMetadataBuilder(AttentionMetadataBuilder):
             for li, impl in enumerate(impls[lo:hi]):
                 impl._cache.view(-1, impl._rec)[block_t] = rec[li]
 
+    def _evict_oldest_retired_sink(self) -> None:
+        """Flush the oldest retired sink to int4 and free its slot.
+
+        Bounded retention: a later prefix-cache hit still finds a valid
+        record (just no longer the fp16 original).
+        """
+        if not self.shared.retired_sinks:
+            return
+        blk, slot = next(iter(self.shared.retired_sinks.items()))
+        del self.shared.retired_sinks[blk]
+        self._flush_tiles([slot], [blk])
+        self.shared.free_slot(slot)
+
     def _kvarn_step(self, cam) -> _KVarNSFAPlan | None:
         if cam is None or cam.num_reqs == 0:
             return None
@@ -403,7 +420,29 @@ class AscendKVarNSFAMetadataBuilder(AttentionMetadataBuilder):
         p = self.persist
         num_reqs = cam.num_reqs
         block_table = cam.block_table_tensor.cpu()
-        seq_lens = cam.seq_lens_cpu[:num_reqs].tolist()
+        # The pool lifecycle MUST agree with what the forward actually
+        # writes. positions and slot_mapping are derived from the runner's
+        # GPU num_computed; the CPU seq_lens chain mirrors the scheduler's
+        # bookkeeping, which runs ahead of the runner's count under spec
+        # decode. A block walk on the skewed count includes blocks whose
+        # rows were never written (phantom partial blocks read as stale
+        # records) and can flush a block before its last rows land. Derive
+        # the lengths from the same positions tensor the slot_mapping was
+        # computed from; the CPU chain remains only as a fallback for
+        # callers that provide no positions (unit-test fakes).
+        qsl_cpu = cam.query_start_loc_cpu
+        if qsl_cpu is None:
+            qsl_cpu = cam.query_start_loc[: num_reqs + 1].to("cpu")
+        qsl = qsl_cpu[: num_reqs + 1]
+        if cam.positions is not None:
+            pos_cpu = cam.positions.cpu()[: int(qsl[-1])]
+            seq_lens = [int(pos_cpu[int(qsl[b + 1]) - 1]) + 1 for b in range(num_reqs)]
+        elif cam._seq_lens_cpu is not None:
+            seq_lens = cam._seq_lens_cpu[:num_reqs].tolist()
+        elif cam.seq_lens_cpu is not None:
+            seq_lens = cam.seq_lens_cpu[:num_reqs].tolist()
+        else:
+            seq_lens = cam.seq_lens[:num_reqs].to("cpu").tolist()
         slot_mapping = (
             cam.slot_mapping.cpu()[: cam.num_input_tokens]
             if cam.slot_mapping is not None
@@ -417,25 +456,61 @@ class AscendKVarNSFAMetadataBuilder(AttentionMetadataBuilder):
         else:
             self.shared.ensure_blocks(max_block_id + 1)
 
-        # 1) reclaim slots of dead blocks
+        # 1) reclaim slots of blocks that left every request's block table
+        # (finished or preempted owners). A COMPLETE block is flushed first —
+        # vLLM's prefix cache may hand it to a future request, which must
+        # find a valid int4 record (a plain discard would leave the previous
+        # occupant's stale bytes for the cache hit to read). A COMPLETE sink
+        # is RETIRED instead: it stays fp16-resident so a prefix-cache hit
+        # re-adopts it byte-identically; eviction (flush to int4) happens on
+        # pool exhaustion, oldest first. A PARTIAL block is safe to discard:
+        # vLLM never prefix-caches partial blocks.
         active = set()
         for b, n in enumerate(n_blocks_per_req):
             if n:
                 active.update(block_table[b, :n].tolist())
+        reclaim_flush_slots: list[int] = []
+        reclaim_flush_blocks: list[int] = []
         for slot in range(self.shared.num_slots):
             blk = self.shared.slot_block[slot]
-            if blk >= 0 and blk not in active:
+            if blk < 0 or blk in active or blk in self.shared.retired_sinks:
+                continue
+            if self.shared.block_fill.get(blk, 0) >= G:
+                if bool(self.shared.sinks[blk]):
+                    self.shared.retired_sinks[blk] = slot
+                else:
+                    reclaim_flush_slots.append(slot)
+                    reclaim_flush_blocks.append(blk)
+            else:
+                self.shared.free_slot(slot)
+        if reclaim_flush_slots:
+            self._flush_tiles(reclaim_flush_slots, reclaim_flush_blocks)
+            for slot in reclaim_flush_slots:
                 self.shared.free_slot(slot)
 
         # 2) assign slots to blocks receiving tokens this step
         valid_sm = slot_mapping[slot_mapping >= 0].tolist()
         for sm in {s // G for s in valid_sm}:
             self.shared.ensure_blocks(sm + 1)
+            if sm in self.shared.retired_sinks:
+                # The block id was recycled to a new writer (its hash was
+                # evicted at reallocation): retirement ends here — the old
+                # fp16 content is unreachable, and a stale retirement must
+                # not let a later evict-oldest flush this slot's NEW partial
+                # rows underneath the live owner. The slot itself transfers
+                # cleanly (block_to_slot already points at it); only
+                # written positions are ever read or flushed.
+                del self.shared.retired_sinks[sm]
             if self.shared.block_to_slot[sm].item() < 0:
-                if self.shared.num_slots >= self.pool_slots_cap - 1:
+                if self.shared.live_slots() >= self.pool_slots_cap - 1:
+                    # Pool exhausted: evict the oldest retired sink (flush to
+                    # int4 so a later prefix hit still finds a valid record)
+                    # before giving up.
+                    self._evict_oldest_retired_sink()
+                if self.shared.live_slots() >= self.pool_slots_cap - 1:
                     raise RuntimeError(
-                        "KVarN pool slot overflow: num_slots="
-                        f"{self.shared.num_slots} >= pool_slots_cap-1="
+                        "KVarN pool slot overflow: live_slots="
+                        f"{self.shared.live_slots()} >= pool_slots_cap-1="
                         f"{self.pool_slots_cap - 1} (scratch reserved). "
                         "Increase the pool sizing (pool_slots_cap)."
                     )
@@ -454,6 +529,13 @@ class AscendKVarNSFAMetadataBuilder(AttentionMetadataBuilder):
         blk_of_blk = block_table[req_of_blk, j_of_blk].long()
         rem_of_blk = (seq_t[req_of_blk] - j_of_blk * G).clamp_(max=G)
         slot_of_blk = self.shared.block_to_slot[blk_of_blk]
+        # Post-step fill watermark for every slot-holding block (seq_lens
+        # include this step's scheduled window, so rem is the fill AFTER the
+        # forward lands). The reclaim above — a later build, after the owner
+        # left every block table — uses it to tell complete blocks (flush or
+        # retire) from partial ones (discard).
+        pool_now = slot_of_blk >= 0
+        self.shared.block_fill.update(zip(blk_of_blk[pool_now].tolist(), rem_of_blk[pool_now].tolist()))
         h_bt = p.h_ws_bt
         h_bt.zero_()
         h_bt[req_of_blk, j_of_blk] = ws_blk_of_blk.to(torch.int32)
@@ -473,26 +555,26 @@ class AscendKVarNSFAMetadataBuilder(AttentionMetadataBuilder):
         # request's lifetime — the same preserve strategy as the dense
         # path (kvarn_v1.py); sinks are known quality-sensitive and cost
         # one pool slot per request (accounted in pool_slots_cap's
-        # per-request term). free_slot clears the flag when the request
-        # dies and the reclaim frees the slot. Stale flags on recycled
-        # block ids are cleared every build (clear-then-mark over the
-        # active blocks), so an id adopted as an interior block never
-        # inherits its dead owner's pin.
+        # per-request term). When the request dies, the reclaim retires a
+        # COMPLETE sink (kept fp16 so a prefix-cache hit re-adopts it
+        # byte-identically) and evicts it to int4 on pool exhaustion,
+        # oldest first. Stale flags on recycled block ids are cleared
+        # every build (clear-then-mark over the active blocks), so an id
+        # adopted as an interior block never inherits its dead owner's
+        # pin.
         self.shared.sinks[blk_of_blk] = False
         self.shared.sinks[blk_of_blk[ws_blk_of_req[n_blocks_t > 0]]] = True
-        qsl = cam.query_start_loc_cpu[: num_reqs + 1]
         past_written = seq_t - (qsl[1:] - qsl[:-1])
         flush_mask = (
             (slot_of_blk >= 0) & (past_written[req_of_blk] >= (j_of_blk + 1) * G) & ~self.shared.sinks[blk_of_blk]
         )
+        flush_blocks: list[int] = []
         if flush_mask.any():
             flush_slots = slot_of_blk[flush_mask].tolist()
             flush_blocks = blk_of_blk[flush_mask].tolist()
             self._flush_tiles(flush_slots, flush_blocks)
-            for slot, blk in zip(flush_slots, flush_blocks):
-                self.shared.block_to_slot[blk] = -1
-                self.shared.slot_block[slot] = -1
-                self.shared.free_slots.append(slot)
+            for slot in flush_slots:
+                self.shared.free_slot(slot)
             slot_of_blk[flush_mask] = -1
 
         # 4) mirror block->slot in the persistent device buffer
@@ -546,13 +628,24 @@ class AscendKVarNSFAMetadataBuilder(AttentionMetadataBuilder):
 
         if valid_sm:
             for idx in ((~is_pool) & (rem_of_blk < G)).nonzero(as_tuple=False).flatten().tolist():
+                blk = int(blk_of_blk[idx])
+                req = int(req_of_blk[idx])
                 logger.error(
-                    "kvarn_sfa: partial block %d (rem=%d) has no pool slot; req=%d seq=%d j=%d",
-                    int(blk_of_blk[idx]),
+                    "kvarn_sfa: partial block %d (rem=%d) has no pool slot; req=%d seq=%d j=%d "
+                    "bt_row=%s qsl=%s fill=%s slot=%d | valid_sm=%s flushed=%s sm=%s pos=%s",
+                    blk,
                     int(rem_of_blk[idx]),
-                    int(req_of_blk[idx]),
-                    int(seq_t[req_of_blk[idx]]),
+                    req,
+                    int(seq_t[req]),
                     int(j_of_blk[idx]),
+                    block_table[req, : n_blocks_per_req[req]].tolist(),
+                    qsl.tolist(),
+                    self.shared.block_fill.get(blk, -1),
+                    int(self.shared.block_to_slot[blk]),
+                    sorted({s // G for s in valid_sm}),
+                    flush_blocks,
+                    slot_mapping.tolist(),
+                    cam.positions[: cam.num_input_tokens].tolist() if cam.positions is not None else None,
                 )
         total_rows = int(n_blocks_t.sum()) * G
         assert n_pool <= p.pool_cap and n_quant <= p.qblk_cap, (
@@ -587,6 +680,12 @@ class AscendKVarNSFAMetadataBuilder(AttentionMetadataBuilder):
 
 class AscendKVarNSFAImpl(AscendSFAImpl):
     """SFA impl storing the MLA latent as KVarN tile records."""
+
+    # Mirrors enable_sparse_sfa_c8/_turboquant on the stock impl: the runner's
+    # KV-cache spec derivation reads the layer's own impl (not the engine-wide
+    # cache dtype), so a spec-decode draft layer kept bf16 via
+    # speculative_config.kv_cache_dtype is typed as a plain bf16 cache.
+    enable_sparse_sfa_kvarn = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -624,17 +723,27 @@ class AscendKVarNSFAImpl(AscendSFAImpl):
         R, ROPE = self.kv_lora_rank, self.qk_rope_head_dim
         AscendKVarNSFABackend.workspace(ws_rows, R, ROPE, device)
         self._ws_rows = ws_rows
-        self._init_topk_remap_buffers(device)
+        # MTP verify steps carry 1+K query rows per request through the same
+        # remap path; pure decode keeps rows_per_req=1.
+        spec = getattr(self.vllm_config, "speculative_config", None)
+        rows_per_req = 1 + int(getattr(spec, "num_speculative_tokens", 0) or 0) if spec is not None else 1
+        self._init_topk_remap_buffers(device, rows_per_req)
 
-    def _init_topk_remap_buffers(self, device) -> None:
-        """Constant tensors of the decode topk-remap path (built once).
+    def _init_topk_remap_buffers(self, device, rows_per_req: int = 1) -> None:
+        """Constant tensors of the topk-remap path (built once).
 
-        Selected tokens are compacted per request into ``pad`` 16-aligned
-        workspace rows (pad = ceil(topk/16)*16); the remapped sparse
-        indices (0..topk) and the compact block table are then constant,
-        so the whole decode materialize is fixed-shape and graph-stable.
-        The request/dst/arange index tensors are constants too — built
-        here once instead of per layer per step.
+        Selected tokens are compacted per query row into ``pad`` 16-aligned
+        workspace rows (pad = ceil(topk/16)*16); the remapped sparse indices
+        and the compact block table are then constant, so the whole remap
+        materialize is fixed-shape and graph-stable. The request/dst/arange
+        index tensors are constants too — built here once instead of per
+        layer per step.
+
+        ``rows_per_req`` = 1 for pure decode; 1+K for MTP verify steps, where
+        each request carries K+1 query rows and every row gets its own
+        ``pad``-row ws region (row g's selected token j lands at ws row
+        g*pad + j; the op reads it via the identity block table, so the
+        per-row indices are the constants g*pad + j).
         """
         topk = self._kvarn_topk()
         max_b = self._kvarn_max_reqs()
@@ -642,20 +751,40 @@ class AscendKVarNSFAImpl(AscendSFAImpl):
         pad = ((topk + bs - 1) // bs) * bs
         self._remap_pad = pad
         self._remap_bs = bs
-        self._remap_ti = (
-            torch.arange(topk, dtype=torch.int32, device=device).view(1, 1, topk).expand(max_b, 1, topk).contiguous()
+        self._remap_rows_per_req = rows_per_req
+        max_rows = max_b * rows_per_req
+        row_ids = torch.arange(max_rows, device=device)
+        slot_ids = torch.arange(topk, device=device)
+        # Per-row ws positions: row g, slot j -> ws row g*pad + j.
+        self._remap_ti = (row_ids * pad).view(max_rows, 1, 1) + slot_ids.view(1, 1, topk)
+        self._remap_ti = self._remap_ti.to(torch.int32).contiguous()
+        # Identity block table over the FULL ws (every request's region):
+        # ws block k holds ws rows [k*bs, k*bs+bs). Request b's rows sit at
+        # global ws positions (b*R+g)*pad + j, so the table must span all
+        # max_b*R*pad/bs blocks — one request's width would push request
+        # b>=1's positions out of bounds.
+        blocks_total = max_b * rows_per_req * pad // bs
+        self._remap_bt = (
+            torch.arange(blocks_total, dtype=torch.int32, device=device)
+            .unsqueeze(0)
+            .expand(max_b, blocks_total)
+            .contiguous()
         )
-        blocks_per_req = pad // bs
-        self._remap_bt = torch.arange(max_b * blocks_per_req, dtype=torch.int32, device=device).view(
-            max_b, blocks_per_req
-        )
-        # [max_b * topk] constants: request id per selected token, compact
-        # ws destination row, and the flat gather arange.
-        self._remap_req = torch.arange(max_b, device=device).repeat_interleave(topk)
-        self._remap_dst = (
-            torch.arange(max_b, device=device).unsqueeze(1) * pad + torch.arange(topk, device=device)
-        ).view(-1)
-        self._remap_ar = torch.arange(max_b * topk, device=device)
+        # [max_rows * topk] constants: request id per selected token (row //
+        # rows_per_req), compact ws destination row, and the flat arange.
+        self._remap_req = (row_ids // rows_per_req).repeat_interleave(topk)
+        self._remap_dst = (row_ids * pad).unsqueeze(1) + slot_ids
+        self._remap_dst = self._remap_dst.view(-1).to(torch.int64)
+        self._remap_ar = torch.arange(max_rows * topk, device=device)
+        # The sparse op masks topk positions by the key length (p < len[b]).
+        # Decode ws positions are 0..topk-1, so the builder's per-request
+        # min(seq, topk) masks exactly the valid slots. Verify row g of
+        # request b sits at ws positions (b*R + g)*pad + j, so the bound must
+        # ramp per request: len[b] = (b+1)*rows_per_req*pad covers exactly
+        # request b's rows and nothing beyond. Slot validity is carried by
+        # the -1s the op skips (its own padding contract, same as the stock
+        # paged path).
+        self._remap_full_lens = torch.arange(1, max_b + 1, dtype=torch.int32, device=device) * (rows_per_req * pad)
 
     def _kvarn_topk(self) -> int:
         return _kvarn_index_topk(self.vllm_config)
@@ -732,10 +861,17 @@ class AscendKVarNSFAImpl(AscendSFAImpl):
         need = self.wanted_pool_slots or 64
         if self._lat_pool is not None and self._pool_slots >= need:
             return
+        # Growth must preserve live rows (a fresh-zeros realloc would wipe
+        # every unflushed block).
         grow = max(need, self._pool_slots)
         G = self._kvarn_group
-        self._lat_pool = torch.zeros(grow, G, self.kv_lora_rank, dtype=torch.float16, device=device)
-        self._rope_pool = torch.zeros(grow, G, self.qk_rope_head_dim, dtype=torch.float16, device=device)
+        new_lat = torch.zeros(grow, G, self.kv_lora_rank, dtype=torch.float16, device=device)
+        new_rope = torch.zeros(grow, G, self.qk_rope_head_dim, dtype=torch.float16, device=device)
+        if self._lat_pool is not None:
+            new_lat[: self._pool_slots] = self._lat_pool
+            new_rope[: self._pool_slots] = self._rope_pool
+        self._lat_pool = new_lat
+        self._rope_pool = new_rope
         self._pool_slots = grow
 
     # ── write path (branch-free, graph-capturable) ────────────────────
@@ -821,10 +957,11 @@ class AscendKVarNSFAImpl(AscendSFAImpl):
                 block_table=block_table,
                 **kw,
             )
-        # Pure-decode steps (one query row per request) use the topk-remap
+        # Pure-decode steps (one query row per request) AND MTP verify steps
+        # (decode_token_per_req = 1+K rows per request) use the topk-remap
         # path: materialize ONLY the indexer-selected tokens into a compact
         # 16-aligned workspace with constant remapped indices. Everything
-        # is fixed-shape ([B*topk] gathers), so the path is graph-stable.
+        # is fixed-shape ([rows*topk] gathers), so the path is graph-stable.
         num_reqs = plan.num_reqs
         from vllm_ascend import envs as _envs
 
@@ -835,36 +972,45 @@ class AscendKVarNSFAImpl(AscendSFAImpl):
         # (harmless duplicates), and the per-request remap_lens buffer
         # (min(seq_len, topk), written by the builder each step) masks them
         # in the sparse call. The remaining gates are shape-only (uniform
-        # decode), which is exactly the population the decode graphs serve.
+        # decode/verify), which is exactly the population the decode graphs
+        # serve. Verify rows pass the -1s through to the sparse op (its own
+        # padding contract, same as the stock paged path) because the
+        # per-request length cannot express per-row counts.
+        # The per-layer SFA metadata does not carry decode_token_per_req, so
+        # the row count comes from the remap buffers' own constant (built
+        # from the speculative config at bind time).
+        rows_per_req = self._remap_rows_per_req
         if (
             not _envs.KVARN_DISABLE_REMAP
             and self._kvarn_topk() % self._remap_bs == 0
             and getattr(attn_metadata, "num_prefills", 0) == 0
-            and ql_nope.shape[0] == num_reqs
+            and ql_nope.shape[0] == num_reqs * rows_per_req
         ):
             return self._topk_remap_attention(
-                ql_nope, q_pe, topk_indices, attn_metadata, actual_seq_lengths_query, num_reqs, **kw
+                ql_nope, q_pe, topk_indices, attn_metadata, actual_seq_lengths_query, num_reqs, rows_per_req, **kw
             )
         return self._block_materialize_attention(
             ql_nope, q_pe, topk_indices, attn_metadata, plan, actual_seq_lengths_query, actual_seq_lengths_key, **kw
         )
 
-    def _topk_remap_gather(self, topk_indices, real_bt, num_reqs):
+    def _topk_remap_gather(self, topk_indices, real_bt, num_reqs, rows_per_req: int = 1):
         """Gather the selected tokens' latent+rope rows (pool or record).
 
-        Fixed-shape [num_reqs*topk] gathers; branch-free (mask + where), so
-        the decode materialize is graph-capturable. Returns bf16 rows.
+        Fixed-shape [num_reqs*rows_per_req*topk] gathers; branch-free (mask +
+        where), so the remap materialize is graph-capturable. ``rows_per_req``
+        is 1 for pure decode and 1+K for MTP verify (each query row carries
+        its own topk selection into its own ws region). Returns bf16 rows.
         """
         R, ROPE, G = (self.kv_lora_rank, self.qk_rope_head_dim, self._kvarn_group)
         NB = R // 2
         topk = topk_indices.shape[-1]
-        S = num_reqs * topk
+        S = num_reqs * rows_per_req * topk
         max_t = real_bt.shape[1] * G - 1
 
-        # [B, 1, topk] -> flat [S]; clamp guards padded/dummy requests whose
-        # selections may exceed the real block-table width.
+        # [rows, 1, topk] -> flat [S]; clamp guards padded/dummy requests
+        # whose selections may exceed the real block-table width.
         t = topk_indices.reshape(-1).to(torch.int64).clamp(0, max_t)  # [S]
-        req = self._remap_req[:S]  # [S] constant
+        req = self._remap_req[:S]  # [S] constant: row // rows_per_req
         blk = real_bt[req, t // G]  # [S] physical block
         pos = t % G  # [S]
         slot = self._b2s_t[blk]  # [S]; <0 -> record
@@ -910,35 +1056,57 @@ class AscendKVarNSFAImpl(AscendSFAImpl):
         attn_metadata,
         actual_seq_lengths_query,
         num_reqs,
+        rows_per_req: int = 1,
         **kw,
     ):
         device = ql_nope.device
         topk = self._kvarn_topk()
         R, ROPE = (self.kv_lora_rank, self.qk_rope_head_dim)
+        rows = num_reqs * rows_per_req
 
         lat_ws, rope_ws = AscendKVarNSFABackend.workspace(self._ws_rows, R, ROPE, device)
-        dst = self._remap_dst[: num_reqs * topk]
-        if self._try_gather_dequant_kernel(topk_indices, attn_metadata.block_table, dst, lat_ws, rope_ws, num_reqs):
+        dst = self._remap_dst[: rows * topk]
+        kernel_ok = self._try_gather_dequant_kernel(
+            topk_indices, attn_metadata.block_table, dst, lat_ws, rope_ws, num_reqs, rows_per_req
+        )
+        if kernel_ok:
             pass  # kernel wrote the compact rows in place
         else:
-            lat_sel, rope_sel = self._topk_remap_gather(topk_indices, attn_metadata.block_table, num_reqs)
+            lat_sel, rope_sel = self._topk_remap_gather(topk_indices, attn_metadata.block_table, num_reqs, rows_per_req)
             lat_ws[dst] = lat_sel
             rope_ws[dst] = rope_sel
 
         lat_paged = lat_ws.view(-1, self._remap_bs, 1, R)
         rope_paged = rope_ws.view(-1, self._remap_bs, 1, ROPE)
 
+        # Remapped indices for the sparse call: row g's slot j is the ws
+        # position g*pad + j (a constant). For multi-row verify the indexer
+        # emits -1 in the slots beyond a row's sequence; pass those through
+        # (the op's own padding contract, same as the stock paged path)
+        # instead of relying on the per-request length, which cannot express
+        # per-row counts. Pure decode keeps the raw constants and masks via
+        # remap_lens exactly as before.
+        if rows_per_req == 1:
+            ti = self._remap_ti[:num_reqs]
+        else:
+            raw = topk_indices.reshape(rows, 1, topk)
+            ti = torch.where(raw >= 0, self._remap_ti[:rows], -1)
+
         # ql_nope is already in the rotated frame (H is baked into W_UK_T).
         q_rot = ql_nope if ql_nope.is_contiguous() else ql_nope.contiguous()
+        # Key lengths: decode masks via the builder's min(seq, topk); verify
+        # rows span the whole per-request ws region, so the constant
+        # full-region length applies and validity rides on the -1s.
+        key_lens = self._remap_lens[:num_reqs] if rows_per_req == 1 else self._remap_full_lens[:num_reqs]
         out = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             q_rot,
             q_pe,
             (lat_paged, rope_paged),
-            self._remap_ti[:num_reqs],
+            ti,
             attn_metadata,
             actual_seq_lengths_query,
-            self._remap_lens[:num_reqs],
+            key_lens,
             block_table=self._remap_bt[:num_reqs],
             sparse_mode=3,
             **kw,
@@ -946,7 +1114,9 @@ class AscendKVarNSFAImpl(AscendSFAImpl):
         # W_UV carries the inverse rotation: return the rotated output as-is.
         return out
 
-    def _try_gather_dequant_kernel(self, topk_indices, real_bt, dst, lat_ws, rope_ws, num_reqs) -> bool:
+    def _try_gather_dequant_kernel(
+        self, topk_indices, real_bt, dst, lat_ws, rope_ws, num_reqs, rows_per_req: int = 1
+    ) -> bool:
         """One fused AscendC op for the whole remap gather+dequant+scatter.
 
         Returns False (caller falls back to the PyTorch path) when the
@@ -961,6 +1131,17 @@ class AscendKVarNSFAImpl(AscendSFAImpl):
             return False
         if topk_indices.dtype != torch.int32 or real_bt.dtype != torch.int32:
             return False
+        # The kernel resolves each selection's block via realBt[s / topk],
+        # i.e. one block-table row PER QUERY ROW: expand each request's row
+        # rows_per_req times (tiny; contiguous for the kernel's GM access).
+        if rows_per_req > 1:
+            real_bt = (
+                real_bt[:num_reqs]
+                .unsqueeze(1)
+                .expand(-1, rows_per_req, -1)
+                .reshape(num_reqs * rows_per_req, real_bt.shape[1])
+                .contiguous()
+            )
         G = self._kvarn_group
         topk = self._kvarn_topk()
         max_t = real_bt.shape[1] * G - 1
