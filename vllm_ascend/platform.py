@@ -271,6 +271,10 @@ class NPUPlatform(Platform):
             and not use_compress
             and getattr(attn_selector_config, "attn_type", None) == AttentionType.DECODER
         ):
+            # KVarN is a quantization mode of the stock SFA impl (the
+            # TurboQuant / sparse-C8 pattern); the backend shim exists only
+            # so kvarn-typed layers select the lifecycle metadata builder —
+            # the draft layers (bf16) resolve to the stock backend/builder.
             return "vllm_ascend.attention.kvarn_sfa_v1.AscendKVarNSFABackend"
 
         if not attn_selector_config.use_pcp and _validate_fa3_backend(key, attn_selector_config):

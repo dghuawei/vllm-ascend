@@ -16,16 +16,14 @@ import pytest
 import torch
 
 import vllm_ascend  # noqa: F401
-from vllm_ascend.attention.kvarn_sfa_v1 import (
-    AscendKVarNSFABackend,
-    AscendKVarNSFAImpl,
-    AscendKVarNSFAMetadataBuilder,
-)
+from vllm_ascend.attention.kvarn_sfa_v1 import AscendKVarNSFAMetadataBuilder
+from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.quantization.methods.kv_cache.kvarn.mla import (
     kvarn_hadamard,
     kvarn_mla_dequant,
     kvarn_mla_tile_layout,
 )
+from vllm_ascend.quantization.methods.kv_cache.kvarn.runtime import KVarNRuntime
 
 R, ROPE, G = 512, 64, 128
 
@@ -78,21 +76,21 @@ class _MiniLayer:
         self._kvarn_bits = 4
         self._kvarn_group = G
         self._rec = kvarn_mla_tile_layout(R, ROPE, G, 4)[5]
-        self._ensure_pool = AscendKVarNSFAImpl._ensure_pool.__get__(self)
-        self.flush_tiles = AscendKVarNSFAImpl.flush_tiles.__get__(self)
+        self._ensure_pool = AscendSFAImpl._ensure_pool.__get__(self)
+        self.flush_tiles = AscendSFAImpl.flush_tiles.__get__(self)
         self._sinkhorn_iters = lambda: 8
         self._ws_rows = 0
         self._scratch_slot = slots - 1
         self._kvarn_topk = lambda: 2048
         self._kvarn_max_reqs = lambda: 8
-        self._init_topk_remap_buffers = AscendKVarNSFAImpl._init_topk_remap_buffers.__get__(self)
-        self._topk_remap_gather = AscendKVarNSFAImpl._topk_remap_gather.__get__(self)
+        self._init_topk_remap_buffers = AscendSFAImpl._init_topk_remap_buffers.__get__(self)
+        self._topk_remap_gather = AscendSFAImpl._topk_remap_gather.__get__(self)
 
     def bind_persistent(self, persist, ws_rows):
         self._ensure_pool(persist.pool_src.device)
         self._b2s_t = persist.b2s_t
         self._scratch_slot = persist.scratch_pool_row // G
-        AscendKVarNSFABackend.workspace(ws_rows, R, ROPE, persist.pool_src.device)
+        KVarNRuntime.workspace(ws_rows, R, ROPE, persist.pool_src.device)
         self._ws_rows = ws_rows
         self._init_topk_remap_buffers(persist.pool_src.device)
 
@@ -131,8 +129,8 @@ class TestKVarNMLAPipeline:
     def test_flush_then_materialize_roundtrip(self):
         torch.manual_seed(0)
         device = torch.device("npu")
-        AscendKVarNSFABackend._impls.clear()
-        AscendKVarNSFABackend._ws.clear()
+        KVarNRuntime.impls.clear()
+        KVarNRuntime._ws.clear()
 
         vc = _FakeVllmConfig()
         layer = _MiniLayer(device, vc)
@@ -142,7 +140,7 @@ class TestKVarNMLAPipeline:
             def __init__(self):
                 AscendKVarNSFAMetadataBuilder.__init__(self, None, ["l0"], vc, device)
 
-        AscendKVarNSFABackend._impls.append(layer)
+        KVarNRuntime.impls.append(layer)
         builder = _Builder()
         assert builder.engine_impls() == [layer]
 
@@ -168,7 +166,7 @@ class TestKVarNMLAPipeline:
 
         # Materialize exactly as the attention path does: full-capacity
         # padded gathers into the persistent workspace.
-        lat_ws, rope_ws = AscendKVarNSFABackend.workspace(layer._ws_rows, R, ROPE, device)
+        lat_ws, rope_ws = KVarNRuntime.workspace(layer._ws_rows, R, ROPE, device)
         lat_ws[plan.pool_dst_rows] = layer._lat_pool.reshape(-1, R)[plan.pool_src_rows].to(torch.bfloat16)
         rope_ws[plan.pool_dst_rows] = layer._rope_pool.reshape(-1, ROPE)[plan.pool_src_rows].to(torch.bfloat16)
         rec = layer._cache.view(-1, layer._rec)[plan.quant_block_ids]
@@ -187,8 +185,8 @@ class TestKVarNMLAPipeline:
     def test_block_reuse(self):
         torch.manual_seed(1)
         device = torch.device("npu")
-        AscendKVarNSFABackend._impls.clear()
-        AscendKVarNSFABackend._ws.clear()
+        KVarNRuntime.impls.clear()
+        KVarNRuntime._ws.clear()
         vc = _FakeVllmConfig()
         layer = _MiniLayer(device, vc)
         layer._cache = torch.zeros(8, G, 1, layer._rec // G, dtype=torch.uint8, device=device)
@@ -197,7 +195,7 @@ class TestKVarNMLAPipeline:
             def __init__(self):
                 AscendKVarNSFAMetadataBuilder.__init__(self, None, ["l0"], vc, device)
 
-        AscendKVarNSFABackend._impls.append(layer)
+        KVarNRuntime.impls.append(layer)
         builder = _Builder()
 
         # request finishes; a new request reuses block ids 5,6
@@ -219,8 +217,8 @@ class TestKVarNMLAPipeline:
         never disturb live slots (graph-safe masked write)."""
         torch.manual_seed(2)
         device = torch.device("npu")
-        AscendKVarNSFABackend._impls.clear()
-        AscendKVarNSFABackend._ws.clear()
+        KVarNRuntime.impls.clear()
+        KVarNRuntime._ws.clear()
         vc = _FakeVllmConfig()
         layer = _MiniLayer(device, vc)
 
@@ -228,7 +226,7 @@ class TestKVarNMLAPipeline:
             def __init__(self):
                 AscendKVarNSFAMetadataBuilder.__init__(self, None, ["l0"], vc, device)
 
-        AscendKVarNSFABackend._impls.append(layer)
+        KVarNRuntime.impls.append(layer)
         builder = _Builder()
         plan = builder._kvarn_step(_CAM([[0]], [4], [4], [0, 1, 2, 3]))
         layer.bind_persistent(builder.persist, builder.persist.qblk_cap * G + G)
@@ -271,8 +269,8 @@ class TestKVarNTopkRemap:
 
         torch.manual_seed(3)
         device = torch.device("npu")
-        AscendKVarNSFABackend._impls.clear()
-        AscendKVarNSFABackend._ws.clear()
+        KVarNRuntime.impls.clear()
+        KVarNRuntime._ws.clear()
         vc = _FakeVllmConfig()
         layer = _MiniLayer(device, vc)
         layer._ensure_pool(device)
@@ -282,7 +280,7 @@ class TestKVarNTopkRemap:
             def __init__(self):
                 AscendKVarNSFAMetadataBuilder.__init__(self, None, ["l0"], vc, device)
 
-        AscendKVarNSFABackend._impls.append(layer)
+        KVarNRuntime.impls.append(layer)
         builder = _Builder()
         builder._preallocate()
         layer.bind_persistent(builder.persist, builder.qblk_cap * G + G)
@@ -352,8 +350,8 @@ class TestKVarNTopkRemap:
 
         torch.manual_seed(31)
         device = torch.device("npu")
-        AscendKVarNSFABackend._impls.clear()
-        AscendKVarNSFABackend._ws.clear()
+        KVarNRuntime.impls.clear()
+        KVarNRuntime._ws.clear()
         vc = _FakeVllmConfig()
         layer = _MiniLayer(device, vc)
         layer._ensure_pool(device)
@@ -363,7 +361,7 @@ class TestKVarNTopkRemap:
             def __init__(self):
                 AscendKVarNSFAMetadataBuilder.__init__(self, None, ["l0"], vc, device)
 
-        AscendKVarNSFABackend._impls.append(layer)
+        KVarNRuntime.impls.append(layer)
         builder = _Builder()
         builder._preallocate()
         layer.bind_persistent(builder.persist, builder.qblk_cap * G + G)
@@ -455,8 +453,8 @@ class TestKVarNGatherDequantKernel:
 
         torch.manual_seed(5)
         device = torch.device("npu")
-        AscendKVarNSFABackend._impls.clear()
-        AscendKVarNSFABackend._ws.clear()
+        KVarNRuntime.impls.clear()
+        KVarNRuntime._ws.clear()
         vc = _FakeVllmConfig()
         layer = _MiniLayer(device, vc)
         layer._ensure_pool(device)
@@ -466,7 +464,7 @@ class TestKVarNGatherDequantKernel:
             def __init__(self):
                 AscendKVarNSFAMetadataBuilder.__init__(self, None, ["l0"], vc, device)
 
-        AscendKVarNSFABackend._impls.append(layer)
+        KVarNRuntime.impls.append(layer)
         builder = _Builder()
         builder._preallocate()
         layer.bind_persistent(builder.persist, builder.qblk_cap * G + G)
@@ -547,8 +545,8 @@ class TestKVarNSinkPreserve:
     def test_sink_block_stays_fp16(self):
         torch.manual_seed(7)
         device = torch.device("npu")
-        AscendKVarNSFABackend._impls.clear()
-        AscendKVarNSFABackend._ws.clear()
+        KVarNRuntime.impls.clear()
+        KVarNRuntime._ws.clear()
         vc = _FakeVllmConfig()
         layer = _MiniLayer(device, vc)
         layer._cache = torch.zeros(8, G, 1, layer._rec // G, dtype=torch.uint8, device=device)
@@ -557,7 +555,7 @@ class TestKVarNSinkPreserve:
             def __init__(self):
                 AscendKVarNSFAMetadataBuilder.__init__(self, None, ["l0"], vc, device)
 
-        AscendKVarNSFABackend._impls.append(layer)
+        KVarNRuntime.impls.append(layer)
         builder = _Builder()
 
         H = kvarn_hadamard(R, device)
@@ -607,8 +605,8 @@ class TestKVarNRemapLens:
 
     def test_lens_track_sequence_lengths(self):
         device = torch.device("npu")
-        AscendKVarNSFABackend._impls.clear()
-        AscendKVarNSFABackend._ws.clear()
+        KVarNRuntime.impls.clear()
+        KVarNRuntime._ws.clear()
         vc = _FakeVllmConfig()
 
         class _Builder(AscendKVarNSFAMetadataBuilder):
@@ -680,8 +678,8 @@ class TestKVarNSpecVerifyWindow:
     """
 
     def _make_builder(self, device, vc):
-        AscendKVarNSFABackend._impls.clear()
-        AscendKVarNSFABackend._ws.clear()
+        KVarNRuntime.impls.clear()
+        KVarNRuntime._ws.clear()
         layer = _MiniLayer(device, vc)
         layer._cache = torch.zeros(8, G, 1, layer._rec // G, dtype=torch.uint8, device=device)
 
@@ -689,7 +687,7 @@ class TestKVarNSpecVerifyWindow:
             def __init__(self):
                 AscendKVarNSFAMetadataBuilder.__init__(self, None, ["l0"], vc, device)
 
-        AscendKVarNSFABackend._impls.append(layer)
+        KVarNRuntime.impls.append(layer)
         return layer, _Builder()
 
     def test_verify_window_flush_and_write_plan(self):
@@ -776,8 +774,8 @@ class TestKVarNPrefixCacheLifecycle:
     blocks discard, and live-shared blocks serve every co-owner."""
 
     def _make_builder(self, device, vc):
-        AscendKVarNSFABackend._impls.clear()
-        AscendKVarNSFABackend._ws.clear()
+        KVarNRuntime.impls.clear()
+        KVarNRuntime._ws.clear()
         layer = _MiniLayer(device, vc)
         layer._cache = torch.zeros(16, G, 1, layer._rec // G, dtype=torch.uint8, device=device)
 
@@ -785,7 +783,7 @@ class TestKVarNPrefixCacheLifecycle:
             def __init__(self):
                 AscendKVarNSFAMetadataBuilder.__init__(self, None, ["l0"], vc, device)
 
-        AscendKVarNSFABackend._impls.append(layer)
+        KVarNRuntime.impls.append(layer)
         return layer, _Builder()
 
     def test_flush_on_reclaim_then_hit_adoption(self):
@@ -893,8 +891,8 @@ class TestKVarNSpecSkewedCpuLengths:
     def test_positions_override_skewed_cpu_chain(self):
         torch.manual_seed(41)
         device = torch.device("npu")
-        AscendKVarNSFABackend._impls.clear()
-        AscendKVarNSFABackend._ws.clear()
+        KVarNRuntime.impls.clear()
+        KVarNRuntime._ws.clear()
         vc = _FakeVllmConfig()
         layer = _MiniLayer(device, vc)
         layer._cache = torch.zeros(8, G, 1, layer._rec // G, dtype=torch.uint8, device=device)
@@ -903,7 +901,7 @@ class TestKVarNSpecSkewedCpuLengths:
             def __init__(self):
                 AscendKVarNSFAMetadataBuilder.__init__(self, None, ["l0"], vc, device)
 
-        AscendKVarNSFABackend._impls.append(layer)
+        KVarNRuntime.impls.append(layer)
         builder = _Builder()
 
         # Forward truth: committed=250, verify window [250..255] -> 256

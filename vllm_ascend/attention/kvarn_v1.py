@@ -46,6 +46,7 @@ from vllm.v1.attention.backend import (  # type: ignore
 from vllm_ascend import envs
 from vllm_ascend.quantization.methods.kv_cache.kvarn import KVARN_CACHE_DTYPES
 from vllm_ascend.quantization.methods.kv_cache.kvarn.config import KVarNConfig
+from vllm_ascend.quantization.methods.kv_cache.kvarn.runtime import _KVarNSharedState
 from vllm_ascend.quantization.methods.kv_cache.kvarn.sinkhorn import (
     variance_normalize_batched,
 )
@@ -66,66 +67,6 @@ def _hadamard(head_dim: int, device: torch.device) -> torch.Tensor:
 
 def _mat_buf_rows() -> int:
     return int(envs.KVARN_MAT_ROWS or 32768)
-
-
-class _KVarNSharedState:
-    """Process-wide pool-slot bookkeeping shared by every KVarN layer."""
-
-    def __init__(self, group: int, grow_hint: int = 4096):
-        self.group = group
-        self.capacity = max(grow_hint, 1)
-        self.block_to_slot = torch.full((self.capacity,), -1, dtype=torch.int64)
-        self.sinks = torch.zeros(self.capacity, dtype=torch.bool)
-        self.slot_block: list[int] = []
-        self.free_slots: list[int] = []
-        self.num_slots = 0
-        # Post-step row count per slot-holding block (how full the block is
-        # once this step's scheduled writes land). The reclaim consults it
-        # when the owner is gone from every block table (finished or
-        # preempted): complete blocks are flushed/retired, partial ones
-        # discarded. Keyed by block id and popped on every free, so a
-        # recycled id never inherits its dead owner's watermark.
-        self.block_fill: dict[int, int] = {}
-        # Complete sink blocks of dead requests, kept fp16-resident so a
-        # prefix-cache hit re-adopts them byte-identically. blk -> slot;
-        # insertion order is age (evict-oldest on pool exhaustion).
-        self.retired_sinks: dict[int, int] = {}
-
-    def live_slots(self) -> int:
-        """Slots currently held (allocated but not on the free list)."""
-        return self.num_slots - len(self.free_slots)
-
-    def ensure_blocks(self, num_blocks: int) -> None:
-        if num_blocks <= self.capacity:
-            return
-        new_cap = self.capacity
-        while new_cap < num_blocks:
-            new_cap *= 2
-        block_to_slot = torch.full((new_cap,), -1, dtype=torch.int64)
-        block_to_slot[: self.capacity] = self.block_to_slot
-        self.block_to_slot = block_to_slot
-        sinks = torch.zeros(new_cap, dtype=torch.bool)
-        sinks[: self.capacity] = self.sinks
-        self.sinks = sinks
-        self.capacity = new_cap
-
-    def alloc_slot(self) -> int:
-        if self.free_slots:
-            return self.free_slots.pop()
-        slot = self.num_slots
-        self.num_slots += 1
-        self.slot_block.append(-1)
-        return slot
-
-    def free_slot(self, slot: int) -> None:
-        blk = self.slot_block[slot]
-        if blk >= 0:
-            self.block_to_slot[blk] = -1
-            self.sinks[blk] = False
-            self.block_fill.pop(blk, None)
-            self.retired_sinks.pop(blk, None)
-        self.slot_block[slot] = -1
-        self.free_slots.append(slot)
 
 
 @dataclass

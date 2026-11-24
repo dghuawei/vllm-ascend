@@ -141,8 +141,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         # the draft VllmConfig and never bind to the KVarN builder's
         # identity-matched registry. validate_kvarn keeps the draft cache
         # bf16 (speculative_config.kv_cache_dtype="auto"); fail loudly if a
-        # future config path slips a KVarN backend into a draft group.
-        from vllm_ascend.attention.kvarn_sfa_v1 import AscendKVarNSFABackend
+        # future config path slips a KVarN-typed cache into a draft group.
         from vllm_ascend.attention.kvarn_v1 import AscendKVarNBackend
 
         planned = {name for g in kv_cache_config.kv_cache_groups for name in g.layer_names}
@@ -163,11 +162,18 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                 getattr(spec, "dtype", None),
             )
             # group.backend is the backend CLASS (get_attn_backend returns
-            # the class), so the guard is subclass-based, not isinstance.
-            assert not issubclass(group.backend, AscendKVarNSFABackend | AscendKVarNBackend), (
+            # the class), so the dense-path guard is subclass-based. The SFA
+            # path is a quantization mode of the shared AscendSFABackend, so
+            # its guard reads the spec's kvarn flag instead.
+            assert not issubclass(group.backend, AscendKVarNBackend), (
                 f"Draft attention group must not use the {group.backend.__name__} "
                 "backend; keep speculative_config.kv_cache_dtype='auto' under a "
                 "KVarN engine."
+            )
+            assert not getattr(spec, "cache_sparse_sfa_kvarn", False), (
+                "Draft attention group must not use a KVarN-typed SFA cache "
+                f"({type(spec).__name__}); keep speculative_config.kv_cache_dtype='auto' "
+                "under a KVarN engine."
             )
 
     def _create_draft_vllm_config(self) -> VllmConfig:

@@ -640,6 +640,7 @@ class AscendConfig:
     enable_sp_by_pass: bool = False
     enable_sparse_sfa_turboquant: bool = False
     enable_sparse_sfa_c8: bool = False
+    enable_sparse_sfa_kvarn: bool = False
     enable_sparse_li_c8: bool = False
     enable_sparse_li_c4: bool = False
     # See https://github.com/vllm-project/vllm-ascend/issues/15896
@@ -918,6 +919,16 @@ class AscendConfig:
         cache_dtype = getattr(cache_config, "cache_dtype", None)
         self.enable_sparse_sfa_turboquant = cache_dtype == "turboquant_4bit_nc" and use_sparse_sfa
         self.enable_sparse_sfa_c8 = vllm_config.cache_config.cache_dtype in ["fp8", "int8"] and use_sparse_sfa
+        # KVarN tile-record latent cache (fp16 tail pool + int4 records).
+        # Engine-wide mirror of the per-layer impl switch (AscendSFAImpl
+        # derives its own flag from the layer's vllm_config so a spec-decode
+        # draft stays bf16); this one serves engine-wide consumers such as
+        # the packed-cache/offload mutex.
+        from vllm_ascend.quantization.methods.kv_cache.kvarn.mla import KVARN_MLA_PRESETS
+
+        self.enable_sparse_sfa_kvarn = (
+            isinstance(cache_dtype, str) and cache_dtype in KVARN_MLA_PRESETS and use_sparse_sfa
+        )
         self.enable_sparse_li_c8 = vllm_config.attention_config.indexer_kv_dtype in ["fp8", "int8"] and use_sparse
         self.enable_sparse_li_c4 = vllm_config.attention_config.indexer_kv_dtype == "mxfp4" and use_sparse
         if self.enable_sparse_li_c8 and self.enable_sparse_li_c4:
@@ -975,7 +986,9 @@ class AscendConfig:
     def uses_packed_sfa_main_cache(self) -> bool:
         """Whether SFA stores its main KV cache in one packed tensor."""
         return bool(
-            getattr(self, "enable_sparse_sfa_c8", False) or getattr(self, "enable_sparse_sfa_turboquant", False)
+            getattr(self, "enable_sparse_sfa_c8", False)
+            or getattr(self, "enable_sparse_sfa_turboquant", False)
+            or getattr(self, "enable_sparse_sfa_kvarn", False)
         )
 
     def _validate_mc2_comm_alg(self, vllm_config: VllmConfig) -> None:
@@ -1872,6 +1885,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # and the model's sparse-attention support,not additional config.
         "enable_sparse_li_c4",
         "enable_sparse_sfa_turboquant",
+        "enable_sparse_sfa_kvarn",
         "enable_sp_by_pass",
         "pd_tp_ratio",
         "pd_head_ratio",
