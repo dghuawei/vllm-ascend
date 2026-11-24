@@ -1340,6 +1340,97 @@ void kvarn_gather_dequant(
                  dst, latWs, ropeWs, scratchSlot, topk, maxT);
 }
 
+at::Tensor kvarn_remapped_attention(
+    const at::Tensor& query,
+    const at::Tensor& query_rope,
+    const at::Tensor& cache,
+    const at::Tensor& lat_pool,
+    const at::Tensor& rope_pool,
+    const at::Tensor& b2s,
+    const at::Tensor& topk_indices,
+    const at::Tensor& real_bt,
+    at::Tensor lat_ws,
+    at::Tensor rope_ws,
+    const at::Tensor& remap_dst,
+    const at::Tensor& remap_ti,
+    const at::Tensor& remap_bt,
+    const at::Tensor& remap_lens,
+    const at::Tensor& remap_full_lens,
+    const at::Tensor& actual_seq_lengths_query,
+    double scale,
+    int64_t scratch_slot,
+    int64_t topk,
+    int64_t max_t,
+    int64_t rows_per_req,
+    int64_t num_reqs,
+    int64_t remap_bs)
+{
+    // One call per layer per decode/verify step: block-table expansion,
+    // the fused gather+dequant into the compact workspace, the remapped
+    // index/length selection, and the stock sparse op — the whole
+    // topk-remap path of AscendSFAImpl._topk_remap_attention.
+    TORCH_CHECK(num_reqs >= 1 && rows_per_req >= 1,
+                "kvarn_remapped_attention: empty batch");
+    const int64_t rows = num_reqs * rows_per_req;
+    const int64_t sel = rows * topk;
+    TORCH_CHECK(topk_indices.dim() == 3 && topk_indices.size(0) == rows &&
+                    topk_indices.size(2) == topk,
+                "kvarn_remapped_attention: topk_indices must be [rows, 1, topk], got ",
+                topk_indices.sizes());
+
+    // 1) One block-table row per query row: the gather resolves each
+    // selection's block via realBt[s / topk].
+    at::Tensor bt = real_bt;
+    if (rows_per_req > 1) {
+        bt = real_bt.narrow(0, 0, num_reqs)
+                   .unsqueeze(1)
+                   .expand({num_reqs, rows_per_req, real_bt.size(1)})
+                   .reshape({rows, real_bt.size(1)})
+                   .contiguous();
+    }
+
+    // 2) Fused gather+dequant into the compact workspace (record or pool
+    // rows; scratch/padded entries are handled in-kernel).
+    kvarn_gather_dequant(cache, topk_indices.reshape({sel}), bt, b2s, lat_pool, rope_pool,
+                         remap_dst.narrow(0, 0, sel), lat_ws, rope_ws, scratch_slot, topk,
+                         max_t);
+
+    // 3) Remapped indices + key lengths. CONTRACT
+    // (tests/ut/attention/kvarn/test_sparse_op_contract.py): the op masks
+    // by POSITION (ti[row, j] < len[req(row)]); -1 selections are skipped
+    // natively. Decode masks via the builder's per-request offset bounds;
+    // verify rows span their whole per-request ws region, so the constant
+    // full-region ramp applies and per-row validity rides on the -1s.
+    at::Tensor ti, key_lens;
+    if (rows_per_req == 1) {
+        ti = remap_ti.narrow(0, 0, num_reqs);
+        key_lens = remap_lens.narrow(0, 0, num_reqs);
+    } else {
+        at::Tensor raw = topk_indices.reshape({rows, 1, topk});
+        ti = at::where(raw >= 0, remap_ti.narrow(0, 0, rows), -1);
+        key_lens = remap_full_lens.narrow(0, 0, num_reqs);
+    }
+
+    // 4) PA_BSND views over the flat workspace.
+    const int64_t r = lat_ws.size(1);
+    const int64_t rope_dim = rope_ws.size(1);
+    at::Tensor lat_paged = lat_ws.view({-1, remap_bs, 1, r});
+    at::Tensor rope_paged = rope_ws.view({-1, remap_bs, 1, rope_dim});
+
+    // 5) The stock sparse op, exactly as the torch path calls it (the
+    // schema defaults for pre/next_tokens are INT64_MAX).
+    auto result = npu_sparse_flash_attention(
+        query, lat_paged, lat_paged, ti, scale,
+        remap_bt.narrow(0, 0, num_reqs), actual_seq_lengths_query, key_lens,
+        query_rope, rope_paged,
+        /*sparse_block_size=*/1, "TND", "PA_BSND",
+        /*sparse_mode=*/3,
+        /*pre_tokens=*/INT64_MAX,
+        /*next_tokens=*/INT64_MAX,
+        /*attention_mode=*/2, /*return_softmax_lse=*/false);
+    return std::get<0>(result);
+}
+
 void npu_scatter_pa_kv_cache(
     const at::Tensor& key,
     const at::Tensor& value,
@@ -4422,5 +4513,19 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "int scratch_slot, int topk, int max_t) -> ()"
     );
     ops.impl("kvarn_gather_dequant", torch::kPrivateUse1, &vllm_ascend::kvarn_gather_dequant);
+
+    ops.def(
+        "kvarn_remapped_attention("
+        "Tensor query, Tensor query_rope, Tensor cache, "
+        "Tensor lat_pool, Tensor rope_pool, Tensor b2s, "
+        "Tensor topk_indices, Tensor real_bt, "
+        "Tensor(a!) lat_ws, Tensor(b!) rope_ws, "
+        "Tensor remap_dst, Tensor remap_ti, Tensor remap_bt, "
+        "Tensor remap_lens, Tensor remap_full_lens, "
+        "Tensor actual_seq_lengths_query, "
+        "float scale, int scratch_slot, int topk, int max_t, "
+        "int rows_per_req, int num_reqs, int remap_bs) -> Tensor"
+    );
+    ops.impl("kvarn_remapped_attention", torch::kPrivateUse1, &vllm_ascend::kvarn_remapped_attention);
 }
 #endif

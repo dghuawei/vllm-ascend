@@ -21,6 +21,10 @@ import torch
 
 from vllm_ascend.quantization.methods.kv_cache.kvarn.mla import KVARN_MLA_PRESETS
 
+# Sparse-op minimum page alignment of the topk-remap workspace: selected
+# tokens are compacted per query row into 16-aligned ws rows.
+KVARN_REMAP_BS = 16
+
 
 def _kvarn_token_expand(base: torch.Tensor, rem: torch.Tensor) -> torch.Tensor:
     """Expand per-block values to per-token plan entries.

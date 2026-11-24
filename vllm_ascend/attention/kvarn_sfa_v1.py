@@ -38,6 +38,7 @@ from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuild
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl
 from vllm_ascend.quantization.methods.kv_cache.kvarn.mla import kvarn_mla_config
 from vllm_ascend.quantization.methods.kv_cache.kvarn.runtime import (
+    KVARN_REMAP_BS,
     KVarNRuntime,
     _kvarn_index_topk,
     _kvarn_token_expand,
@@ -440,14 +441,22 @@ class AscendKVarNSFAMetadataBuilder(AttentionMetadataBuilder):
 
         # 4) mirror block->slot in the persistent device buffer
         p.b2s_t[: self.shared.capacity].copy_(self.shared.block_to_slot, non_blocking=True)
-        # Per-request valid selection counts for the remapped sparse call:
-        # min(seq_len, topk). Padded requests (graph padding beyond
-        # num_reqs) get 0 so a replay never attends stale workspace rows.
+        # Per-request valid selection bounds for the remapped sparse call.
+        # CONTRACT (pinned by test_sparse_op_contract.py): the op masks by
+        # POSITION — selection j is attended iff ti[b, j] < len[b]. Decode
+        # ti values are per-request OFFSET (b*pad + j), so the bound must be
+        # the request's ws region base plus its valid selection count
+        # min(seq_len, topk). (A plain min(seq, topk) bound masked every
+        # request but the first at concurrency >= 2 — a latent non-MTP bug;
+        # MTP serves only run the verify scheme and never noticed. Padded
+        # requests beyond num_reqs keep 0 so a replay never attends stale
+        # workspace rows.)
         topk = self.topk
+        pad = ((topk + KVARN_REMAP_BS - 1) // KVARN_REMAP_BS) * KVARN_REMAP_BS
         h_lens = p.h_remap_lens
         h_lens.zero_()
         for b, s in enumerate(seq_lens):
-            h_lens[b] = s if s < topk else topk
+            h_lens[b] = b * pad + (s if s < topk else topk)
         p.remap_lens.copy_(h_lens, non_blocking=True)
 
         # 4b) write plan: flat pool rows for this step's tokens. The chain is

@@ -7,6 +7,15 @@ rows + dequantized records, capacity-padded) against a full-precision
 reference. The full SFA forward (torch_npu sparse op, indexer) is
 exercised by the GLM-5.3 E2E.
 
+The custom AscendC ops (kvarn_gather_dequant / kvarn_remapped_attention)
+need the custom-op vendor package visible to the CANN registry BEFORE the
+process starts (glibc caches LD_LIBRARY_PATH; the pytest plugin's
+in-process bootstrap comes too late). Run with:
+
+  ASCEND_CUSTOM_OPP_PATH=$PWD/vllm_ascend/_cann_ops_custom/vendors/custom_transformer \\
+  LD_LIBRARY_PATH=$PWD/vllm_ascend/_cann_ops_custom/vendors/custom_transformer/op_api/lib:$LD_LIBRARY_PATH \\
+  pytest -sv tests/ut/attention/kvarn/test_kvarn_mla_pipeline.py
+
 Run: pytest -sv tests/ut/attention/kvarn/test_kvarn_mla_pipeline.py
 """
 
@@ -24,6 +33,12 @@ from vllm_ascend.quantization.methods.kv_cache.kvarn.mla import (
     kvarn_mla_tile_layout,
 )
 from vllm_ascend.quantization.methods.kv_cache.kvarn.runtime import KVarNRuntime
+from vllm_ascend.utils import bootstrap_custom_op_env
+
+# Register the custom AscendC ops (kvarn_gather_dequant) for this process —
+# without the vendor path the CANN op registry cannot resolve the tiling
+# function and every kernel test would skip.
+bootstrap_custom_op_env(include_vendor_lib=True)
 
 R, ROPE, G = 512, 64, 128
 
@@ -85,6 +100,10 @@ class _MiniLayer:
         self._kvarn_max_reqs = lambda: 8
         self._init_topk_remap_buffers = AscendSFAImpl._init_topk_remap_buffers.__get__(self)
         self._topk_remap_gather = AscendSFAImpl._topk_remap_gather.__get__(self)
+        self._topk_remap_attention = AscendSFAImpl._topk_remap_attention.__get__(self)
+        self._remapped_attention_op = AscendSFAImpl._remapped_attention_op.__get__(self)
+        self._try_gather_dequant_kernel = AscendSFAImpl._try_gather_dequant_kernel.__get__(self)
+        self.scale = R**-0.5
 
     def bind_persistent(self, persist, ws_rows):
         self._ensure_pool(persist.pool_src.device)
@@ -535,6 +554,80 @@ class TestKVarNGatherDequantKernel:
         assert torch.equal(lat_ws[dst], lat_ws_ref[dst]), "latent rows must be bit-exact"
         assert torch.equal(rope_ws[dst], rope_ws_ref[dst]), "rope rows must be bit-exact"
 
+    def test_remapped_attention_matches_torch(self):
+        """The one-call C++ wrapper (kvarn_remapped_attention) must be
+        bit-identical to the torch fallback of _topk_remap_attention:
+        same gather into the ws, same remapped indices/lens, same sparse
+        call. Two requests — one record-backed block, one pool-backed
+        block — exercise both KV sources through the wrapper."""
+        import vllm_ascend.vllm_ascend_C  # noqa: F401  (registers torch.ops._C_ascend)
+
+        from vllm_ascend import envs
+        from vllm_ascend.quantization.methods.kv_cache.kvarn.mla import (
+            kvarn_mla_flush,
+        )
+
+        if getattr(torch.ops._C_ascend, "kvarn_remapped_attention", None) is None:
+            pytest.skip("kvarn_remapped_attention custom op not built")
+
+        torch.manual_seed(11)
+        device = torch.device("npu")
+        KVarNRuntime.impls.clear()
+        KVarNRuntime._ws.clear()
+        vc = _FakeVllmConfig()
+        layer = _MiniLayer(device, vc)
+        layer._ensure_pool(device)
+        layer._cache = torch.zeros(8, G, 1, layer._rec // G, dtype=torch.uint8, device=device)
+
+        class _Builder(AscendKVarNSFAMetadataBuilder):
+            def __init__(self):
+                AscendKVarNSFAMetadataBuilder.__init__(self, None, ["l0"], vc, device)
+
+        KVarNRuntime.impls.append(layer)
+        builder = _Builder()
+        builder._preallocate()
+        layer.bind_persistent(builder.persist, builder.qblk_cap * G + G)
+        layer._remap_lens = builder.persist.remap_lens
+
+        # req0: block 0 -> packed record; req1: block 1 -> live pool slot.
+        lat_rot = torch.randn(G, R, device=device, dtype=torch.float16)
+        rope_rot = torch.randn(G, ROPE, device=device, dtype=torch.float16)
+        rec = kvarn_mla_flush(lat_rot.unsqueeze(0), rope_rot.unsqueeze(0), bits=4, sinkhorn_iters=8)
+        layer._cache.view(-1, layer._rec)[0] = rec[0]
+        builder._kvarn_step(_CAM([[0, 0, 0], [1, 1, 1]], [G, G], [1, 1], [0, G]))
+        builder.shared.block_to_slot[0] = -1  # block 0 reads as a record
+        slot_b1 = int(builder.shared.block_to_slot[1])  # the builder assigned it
+        layer._b2s_t[: builder.shared.capacity] = builder.shared.block_to_slot.to(device)
+        layer._lat_pool[slot_b1] = lat_rot
+        layer._rope_pool[slot_b1] = rope_rot
+
+        # Full-width selections: the remap constants are built for
+        # index_topk=2048, so the wrapper's shape checks require it.
+        topk = layer._kvarn_topk()
+        ti = torch.arange(topk, device=device, dtype=torch.int32).view(1, 1, topk).repeat(2, 1, 1)
+        ti[1, 0, -3:] = -1  # beyond req1's sequence: clamp + lens mask
+        real_bt = torch.tensor([[0, 0, 0], [1, 1, 1]], dtype=torch.int32, device=device)
+        # The builder's step already wrote the per-request offset bounds
+        # (position-masking contract): [0*pad + G, 1*pad + G].
+
+        class _MD:
+            block_table = real_bt
+            slot_mapping = torch.zeros(1, dtype=torch.int64)
+
+        q = torch.randn(2, 1, R, device=device, dtype=torch.bfloat16)
+        q_pe = torch.randn(2, 1, ROPE, device=device, dtype=torch.bfloat16)
+        asq = torch.tensor([1, 2], dtype=torch.int32, device=device)  # cumulative
+
+        out_op = layer._topk_remap_attention(q, q_pe, ti, _MD, asq, num_reqs=2, rows_per_req=1)
+        try:
+            envs.KVARN_ASCENDC = False  # force the pure-torch fallback
+            out_torch = layer._topk_remap_attention(q, q_pe, ti, _MD, asq, num_reqs=2, rows_per_req=1)
+        finally:
+            del envs.KVARN_ASCENDC  # restore the lazy env lookup
+
+        assert out_op.shape == out_torch.shape
+        assert torch.equal(out_op, out_torch), "wrapper output must be bit-identical to the torch path"
+
 
 class TestKVarNSinkPreserve:
     """Each request's block 0 (the attention sink: system prompt and
@@ -599,9 +692,16 @@ class TestKVarNSinkPreserve:
 
 
 class TestKVarNRemapLens:
-    """The builder must publish per-request valid selection counts
-    (min(seq_len, topk)) into the persistent remap_lens buffer every step,
-    and zero the padded region so graph replays never attend stale rows."""
+    """The builder must publish per-request valid selection BOUNDS into the
+    persistent remap_lens buffer every step, and zero the padded region so
+    graph replays never attend stale rows.
+
+    CONTRACT (test_sparse_op_contract.py): the op masks by POSITION —
+    selection j is attended iff ti[b, j] < len[b]. Decode ti values are
+    per-request OFFSET (b*pad + j), so the bound is the request's ws region
+    base (b*pad) plus its valid selection count min(seq_len, topk). A plain
+    min(seq, topk) bound masked every request but the first at concurrency
+    >= 2 (latent non-MTP bug; MTP serves only run the verify scheme)."""
 
     def test_lens_track_sequence_lengths(self):
         device = torch.device("npu")
@@ -622,9 +722,10 @@ class TestKVarNRemapLens:
         bt[1, :40] = torch.arange(40)
         cam = _CAM(bt.tolist(), [300, 5000], [1, 1], [0, 128])
         builder._kvarn_step(cam)
+        pad = 2048  # ceil(index_topk=2048 / 16) * 16: the ws region width
         lens = builder.persist.remap_lens.cpu()
-        assert lens[0].item() == 300, "short sequence: lens must equal seq_len"
-        assert lens[1].item() == 2048, "long sequence: lens must clamp to topk"
+        assert lens[0].item() == 0 * pad + 300, "short sequence: region base + seq_len"
+        assert lens[1].item() == 1 * pad + 2048, "long sequence: region base + clamped topk"
         assert int(lens[2:].sum()) == 0, "padded requests must have zero length"
         # a later step with fewer requests must not leave stale lengths
         cam = _CAM([list(range(6))], [700], [1], [0])

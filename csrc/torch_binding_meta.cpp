@@ -727,6 +727,35 @@ void kvarn_gather_dequant_meta(
     return;
 }
 
+at::Tensor kvarn_remapped_attention_meta(
+    const at::Tensor &query,
+    const at::Tensor &query_rope,
+    const at::Tensor &cache,
+    const at::Tensor &lat_pool,
+    const at::Tensor &rope_pool,
+    const at::Tensor &b2s,
+    const at::Tensor &topk_indices,
+    const at::Tensor &real_bt,
+    at::Tensor lat_ws,
+    at::Tensor rope_ws,
+    const at::Tensor &remap_dst,
+    const at::Tensor &remap_ti,
+    const at::Tensor &remap_bt,
+    const at::Tensor &remap_lens,
+    const at::Tensor &remap_full_lens,
+    const at::Tensor &actual_seq_lengths_query,
+    double scale,
+    int64_t scratch_slot,
+    int64_t topk,
+    int64_t max_t,
+    int64_t rows_per_req,
+    int64_t num_reqs,
+    int64_t remap_bs)
+{
+    // The attention output mirrors the TND query shape.
+    return at::empty(query.sizes(), query.options());
+}
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
 npu_copy_and_expand_eagle_inputs_meta(
     const at::Tensor &target_token_ids,
@@ -1995,6 +2024,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("transpose_kv_cache_by_block", &vllm_ascend::meta::transpose_kv_cache_by_block_meta);
     // kvarn_gather_dequant
     ops.impl("kvarn_gather_dequant", &vllm_ascend::meta::kvarn_gather_dequant_meta);
+    // kvarn_remapped_attention
+    ops.impl("kvarn_remapped_attention", &vllm_ascend::meta::kvarn_remapped_attention_meta);
     // npu_sign_bits_pack
     ops.impl("npu_sign_bits_pack", &vllm_ascend::meta::npu_sign_bits_pack_meta);
     // CopyAndExpandEagleInputs

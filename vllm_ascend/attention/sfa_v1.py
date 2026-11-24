@@ -69,6 +69,7 @@ from vllm_ascend.quantization.methods.kv_cache.kvarn.mla import (
     kvarn_mla_tile_layout,
 )
 from vllm_ascend.quantization.methods.kv_cache.kvarn.runtime import (
+    KVARN_REMAP_BS,
     KVarNRuntime,
     _kvarn_index_topk,
     is_kvarn_mla,
@@ -2253,7 +2254,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         """
         topk = self._kvarn_topk()
         max_b = self._kvarn_max_reqs()
-        bs = 16  # sparse-op minimum page alignment
+        bs = KVARN_REMAP_BS
         pad = ((topk + bs - 1) // bs) * bs
         self._remap_pad = pad
         self._remap_bs = bs
@@ -2501,6 +2502,23 @@ class AscendSFAImpl(MLAAttentionImpl):
         rope_sel = torch.where(from_pool.unsqueeze(-1), rope_pool_g.to(torch.bfloat16), rope_rec_g)
         return lat_sel, rope_sel
 
+    def _remapped_attention_op(self, topk_indices, real_bt):
+        """The one-call C++ wrapper for the whole remap path, when available.
+
+        Returns None when the extension lacks the op, KVARN_ASCENDC=0, or
+        the indexer's dtypes fall back (the torch path below handles them).
+        """
+        from vllm_ascend import envs as _envs
+
+        if not _envs.KVARN_ASCENDC:
+            return None
+        op = getattr(torch.ops._C_ascend, "kvarn_remapped_attention", None)
+        if op is None:
+            return None
+        if topk_indices.dtype != torch.int32 or real_bt.dtype != torch.int32:
+            return None
+        return op
+
     def _topk_remap_attention(
         self,
         ql_nope,
@@ -2517,14 +2535,48 @@ class AscendSFAImpl(MLAAttentionImpl):
         rows = num_reqs * rows_per_req
 
         lat_ws, rope_ws = KVarNRuntime.workspace(self._ws_rows, R, ROPE, device)
+        # ql_nope is already in the rotated frame (H is baked into W_UK_T).
+        q_rot = ql_nope if ql_nope.is_contiguous() else ql_nope.contiguous()
+        real_bt = attn_metadata.block_table
+        op = self._remapped_attention_op(topk_indices, real_bt)
+        if op is not None:
+            # One fused call per layer per step: block-table expansion,
+            # gather+dequant into the compact ws, remapped index/length
+            # selection, and the stock sparse op — all the glue the torch
+            # fallback below spells out (bit-parity is pinned by
+            # test_remapped_attention_matches_torch).
+            return op(
+                q_rot,
+                q_pe,
+                self._cache.view(-1, self._rec),
+                self._lat_pool,
+                self._rope_pool,
+                self._b2s_t,
+                topk_indices,
+                real_bt,
+                lat_ws,
+                rope_ws,
+                self._remap_dst,
+                self._remap_ti,
+                self._remap_bt,
+                self._remap_lens,
+                self._remap_full_lens,
+                actual_seq_lengths_query,
+                self.scale,
+                self._scratch_slot,
+                topk,
+                real_bt.shape[1] * self._kvarn_group - 1,
+                rows_per_req,
+                num_reqs,
+                self._remap_bs,
+            )
+
         dst = self._remap_dst[: rows * topk]
-        kernel_ok = self._try_gather_dequant_kernel(
-            topk_indices, attn_metadata.block_table, dst, lat_ws, rope_ws, num_reqs, rows_per_req
-        )
+        kernel_ok = self._try_gather_dequant_kernel(topk_indices, real_bt, dst, lat_ws, rope_ws, num_reqs, rows_per_req)
         if kernel_ok:
             pass  # kernel wrote the compact rows in place
         else:
-            lat_sel, rope_sel = self._topk_remap_gather(topk_indices, attn_metadata.block_table, num_reqs, rows_per_req)
+            lat_sel, rope_sel = self._topk_remap_gather(topk_indices, real_bt, num_reqs, rows_per_req)
             lat_ws[dst] = lat_sel
             rope_ws[dst] = rope_sel
 
@@ -2544,11 +2596,9 @@ class AscendSFAImpl(MLAAttentionImpl):
             raw = topk_indices.reshape(rows, 1, topk)
             ti = torch.where(raw >= 0, self._remap_ti[:rows], -1)
 
-        # ql_nope is already in the rotated frame (H is baked into W_UK_T).
-        q_rot = ql_nope if ql_nope.is_contiguous() else ql_nope.contiguous()
-        # Key lengths: decode masks via the builder's min(seq, topk); verify
-        # rows span the whole per-request ws region, so the constant
-        # full-region length applies and validity rides on the -1s.
+        # Key lengths: decode masks via the builder's per-request offset
+        # bounds; verify rows span the whole per-request ws region, so the
+        # constant full-region length applies and validity rides on the -1s.
         key_lens = self._remap_lens[:num_reqs] if rows_per_req == 1 else self._remap_full_lens[:num_reqs]
         out = DeviceOperator.execute_sparse_flash_attention_process(
             self,
