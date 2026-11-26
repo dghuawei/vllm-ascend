@@ -138,6 +138,14 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Default 1 uses the kernel when the custom-op package provides it.
     # This configuration is not sensitive.
     "KVARN_ASCENDC": lambda: bool(int(os.getenv("KVARN_ASCENDC") or 1)),
+    # KVarN: use the fused dual-source sparse attention AscendC op
+    # (kvarn_sparse_flash_attention_vllm) instead of the remap path.
+    # Valid values: 0 (default, remap path) or 1 (fused op; requires the
+    # custom-op package built with the fused kernel).
+    # This configuration is not sensitive.
+    "KVARN_FUSED_ATTN": lambda: bool(int(os.getenv("KVARN_FUSED_ATTN") or 0)),
+    # KVarN: one-shot dump of the fused op's inputs (debugging only).
+    "KVARN_FUSED_DUMP": lambda: bool(int(os.getenv("KVARN_FUSED_DUMP") or 0)),
 }
 
 # end-env-vars-definition

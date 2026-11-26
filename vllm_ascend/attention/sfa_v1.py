@@ -2226,6 +2226,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         # topk slots beyond a request's sequence; the gather clamps those
         # to position 0 (harmless duplicates) and these lengths mask them.
         self._remap_lens = persist.remap_lens
+        self._plain_lens = persist.plain_lens
         self._scratch_slot = persist.scratch_pool_row // self._kvarn_group
         R, ROPE = self.kv_lora_rank, self.qk_rope_head_dim
         KVarNRuntime.workspace(ws_rows, R, ROPE, device)
@@ -2433,6 +2434,24 @@ class AscendSFAImpl(MLAAttentionImpl):
         # The per-layer SFA metadata does not carry decode_token_per_req, so
         # the row count comes from the remap buffers' own constant (built
         # from the speculative config at bind time).
+        # The fused dual-source op (Phase 4): reads the record cache and the
+        # fp16 pools directly with REAL geometry (real block table, real
+        # token positions, plain min(seq, topk) bounds) — no workspace, no
+        # remap constants. Off by default (KVARN_FUSED_ATTN); the remap path
+        # below is the validated fallback.
+        if (
+            _envs.KVARN_FUSED_ATTN
+            and getattr(torch.ops._C_ascend, "kvarn_sparse_flash_attention", None) is not None
+            and topk_indices.dtype == torch.int32
+            and attn_metadata.block_table.dtype == torch.int32
+            # Decode/verify only: prefill keeps the validated materialize
+            # path (the joint-prefill case through the fused op degraded —
+            # under investigation; prefill is a small fraction of tokens).
+            and getattr(attn_metadata, "num_prefills", 0) == 0
+        ):
+            return self._kvarn_fused_attention(
+                ql_nope, q_pe, topk_indices, attn_metadata, actual_seq_lengths_query, plan
+            )
         rows_per_req = self._remap_rows_per_req
         if (
             not _envs.KVARN_DISABLE_REMAP
@@ -2501,6 +2520,76 @@ class AscendSFAImpl(MLAAttentionImpl):
         lat_sel = torch.where(from_pool.unsqueeze(-1), lat_pool_g.to(torch.bfloat16), lat_rec_g)
         rope_sel = torch.where(from_pool.unsqueeze(-1), rope_pool_g.to(torch.bfloat16), rope_rec_g)
         return lat_sel, rope_sel
+
+    def _kvarn_fused_attention(self, ql_nope, q_pe, topk_indices, attn_metadata, actual_seq_lengths_query, plan):
+        """One fused op call: dual-source load + dequant + sparse attention.
+
+        The C8-family op takes the concatenated nope||rope query row and
+        returns the nope-width attention output.
+        """
+        query = torch.cat([ql_nope, q_pe], dim=-1)
+        if not query.is_contiguous():
+            query = query.contiguous()
+        from vllm_ascend import envs as _fenvs
+
+        # Never evaluate the lens max inside a captured region (D2H sync).
+        _dump_sig = (
+            _fenvs.KVARN_FUSED_DUMP
+            and not plan.captured
+            and plan.num_reqs >= 2
+            and int(self._plain_lens[: plan.num_reqs].max()) > 1000
+        )
+        out = torch.ops._C_ascend.kvarn_sparse_flash_attention(
+            query=query,
+            key=self._cache.view(-1, self._rec),
+            value=self._cache.view(-1, self._rec),
+            sparse_indices=topk_indices,
+            lat_pool=self._lat_pool,
+            rope_pool=self._rope_pool,
+            b2s=self._b2s_t,
+            block_table=attn_metadata.block_table,
+            actual_seq_lengths_query=actual_seq_lengths_query,
+            actual_seq_lengths_kv=self._plain_lens[: plan.num_reqs],
+            scale_value=self.scale,
+            sparse_block_size=1,
+            layout_query="TND",
+            layout_kv="PA_BSND",
+            sparse_mode=3,
+            attention_mode=2,
+            rope_head_dim=self.qk_rope_head_dim,
+            kvarn_group=self._kvarn_group,
+            kvarn_bits=self._kvarn_bits,
+        )[0]
+        if _dump_sig and KVarNRuntime.fused_dump_count < 12:
+            KVarNRuntime.fused_dump_count += 1
+            import os
+
+            dump_dir = os.environ.get("KVARN_FUSED_DUMP_DIR", "/tmp/opencode/glm/fused_dump")
+            os.makedirs(dump_dir, exist_ok=True)
+            bt = attn_metadata.block_table
+            blocks = torch.unique(bt[bt >= 0].to(torch.int64))
+            cache_rows = self._cache.view(-1, self._rec)[blocks].cpu()
+            torch.save(
+                {
+                    "query": query.cpu(),
+                    "serve_out": out.cpu(),
+                    "ti": topk_indices.cpu(),
+                    "bt": bt.cpu(),
+                    "asq": actual_seq_lengths_query.cpu(),
+                    "lens": self._plain_lens[: plan.num_reqs].cpu(),
+                    "b2s": self._b2s_t[:4096].cpu(),
+                    "lat_pool": self._lat_pool.cpu(),
+                    "rope_pool": self._rope_pool.cpu(),
+                    "cache_rows": cache_rows,
+                    "cache_blocks": blocks.cpu(),
+                    "num_reqs": plan.num_reqs,
+                    "rows_per_req": query.shape[0] // plan.num_reqs,
+                    "scale": self.scale,
+                },
+                os.path.join(dump_dir, f"inputs_{KVarNRuntime.fused_dump_count - 1:02d}.pt"),
+            )
+        # W_UV carries the inverse rotation: return the rotated output as-is.
+        return out
 
     def _remapped_attention_op(self, topk_indices, real_bt):
         """The one-call C++ wrapper for the whole remap path, when available.

@@ -1431,6 +1431,64 @@ at::Tensor kvarn_remapped_attention(
     return std::get<0>(result);
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor> kvarn_sparse_flash_attention(
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const at::Tensor& sparse_indices,
+    const at::Tensor& lat_pool,
+    const at::Tensor& rope_pool,
+    const at::Tensor& b2s,
+    const c10::optional<at::Tensor>& block_table,
+    const c10::optional<at::Tensor>& actual_seq_lengths_query,
+    const c10::optional<at::Tensor>& actual_seq_lengths_kv,
+    double scale_value,
+    int64_t sparse_block_size,
+    c10::string_view layout_query,
+    c10::string_view layout_kv,
+    int64_t sparse_mode,
+    int64_t pre_tokens,
+    int64_t next_tokens,
+    int64_t attention_mode,
+    int64_t rope_head_dim,
+    bool return_softmax_lse,
+    int64_t kvarn_group,
+    int64_t kvarn_bits)
+{
+    // The fused KVarN dual-source sparse MLA attention (query is the
+    // concatenated nope||rope row, as the C8 family expects).
+    TORCH_CHECK(query.numel() > 0, "Tensor query is empty.");
+    TORCH_CHECK(key.dim() == 2 && key.scalar_type() == at::kByte && key.is_contiguous(),
+                "key must be a contiguous 2D uint8 record cache [blocks, recBytes]");
+    TORCH_CHECK(lat_pool.dim() == 3 && lat_pool.scalar_type() == at::kHalf && lat_pool.is_contiguous(),
+                "lat_pool must be a contiguous 3D fp16 tensor [slots, group, headDim]");
+    TORCH_CHECK(rope_pool.dim() == 3 && rope_pool.scalar_type() == at::kHalf && rope_pool.is_contiguous(),
+                "rope_pool must be a contiguous 3D fp16 tensor [slots, group, ropeDim]");
+    TORCH_CHECK(b2s.scalar_type() == at::kLong && b2s.is_contiguous(), "b2s must be a contiguous int64 tensor");
+    TORCH_CHECK(sparse_block_size == 1, "kvarn_sparse_flash_attention currently requires sparse_block_size=1");
+    TORCH_CHECK(!return_softmax_lse, "kvarn_sparse_flash_attention does not support return_softmax_lse");
+
+    std::string layout_query_str = std::string(layout_query);
+    std::string layout_kv_str = std::string(layout_kv);
+    char *layout_query_ptr = const_cast<char *>(layout_query_str.c_str());
+    char *layout_kv_ptr = const_cast<char *>(layout_kv_str.c_str());
+
+    const int64_t headDim = 512;
+    auto outSize = query.sizes().vec();
+    outSize.back() = headDim; // the concatenated rope half is dropped
+    at::Tensor attention_out = at::empty(outSize, query.options());
+    at::Tensor softmax_max = at::empty({0}, query.options().dtype(at::kFloat));
+    at::Tensor softmax_sum = at::empty({0}, query.options().dtype(at::kFloat));
+    // The generated aclnn signature is inputs -> attrs -> outputs.
+    EXEC_NPU_CMD(aclnnKvarnSparseFlashAttentionVllm, query, key, value, sparse_indices,
+                 lat_pool, rope_pool, b2s, block_table, actual_seq_lengths_query, actual_seq_lengths_kv,
+                 scale_value, sparse_block_size, layout_query_ptr, layout_kv_ptr, sparse_mode,
+                 pre_tokens, next_tokens, attention_mode, rope_head_dim, return_softmax_lse,
+                 kvarn_group, kvarn_bits,
+                 attention_out, softmax_max, softmax_sum);
+    return std::tuple<at::Tensor, at::Tensor, at::Tensor>(attention_out, softmax_max, softmax_sum);
+}
+
 void npu_scatter_pa_kv_cache(
     const at::Tensor& key,
     const at::Tensor& value,
@@ -4527,5 +4585,21 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "int rows_per_req, int num_reqs, int remap_bs) -> Tensor"
     );
     ops.impl("kvarn_remapped_attention", torch::kPrivateUse1, &vllm_ascend::kvarn_remapped_attention);
+
+    ops.def(
+        "kvarn_sparse_flash_attention("
+        "Tensor query, Tensor key, Tensor value, Tensor sparse_indices, "
+        "Tensor lat_pool, Tensor rope_pool, Tensor b2s, "
+        "Tensor? block_table, Tensor? actual_seq_lengths_query, "
+        "Tensor? actual_seq_lengths_kv, "
+        "float scale_value, int sparse_block_size, "
+        "str layout_query='BSND', str layout_kv='BSND', "
+        "int sparse_mode=3, int pre_tokens=9223372036854775807, "
+        "int next_tokens=9223372036854775807, int attention_mode=0, "
+        "int rope_head_dim=64, bool return_softmax_lse=False, "
+        "int kvarn_group=128, int kvarn_bits=4) -> "
+        "(Tensor attention_out, Tensor softmax_max, Tensor softmax_sum)"
+    );
+    ops.impl("kvarn_sparse_flash_attention", torch::kPrivateUse1, &vllm_ascend::kvarn_sparse_flash_attention);
 }
 #endif

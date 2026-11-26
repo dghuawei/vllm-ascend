@@ -628,6 +628,95 @@ class TestKVarNGatherDequantKernel:
         assert out_op.shape == out_torch.shape
         assert torch.equal(out_op, out_torch), "wrapper output must be bit-identical to the torch path"
 
+    def test_fused_attention_matches_remap(self):
+        """The Phase-4 fused dual-source op must agree with the validated
+        remap path on the same fixture (one record-backed block + one
+        pool-backed block, two requests). The attention implementations
+        differ (C8-fork cube/softmax vs the stock sparse op), so the gate
+        is a tight allclose, not bit equality."""
+        import vllm_ascend.vllm_ascend_C  # noqa: F401  (registers torch.ops._C_ascend)
+
+        from vllm_ascend.quantization.methods.kv_cache.kvarn.mla import (
+            kvarn_mla_flush,
+        )
+
+        if getattr(torch.ops._C_ascend, "kvarn_sparse_flash_attention", None) is None:
+            pytest.skip("kvarn_sparse_flash_attention custom op not built")
+
+        torch.manual_seed(23)
+        device = torch.device("npu")
+        KVarNRuntime.impls.clear()
+        KVarNRuntime._ws.clear()
+        vc = _FakeVllmConfig()
+        layer = _MiniLayer(device, vc)
+        layer._ensure_pool(device)
+        layer._cache = torch.zeros(8, G, 1, layer._rec // G, dtype=torch.uint8, device=device)
+
+        class _Builder(AscendKVarNSFAMetadataBuilder):
+            def __init__(self):
+                AscendKVarNSFAMetadataBuilder.__init__(self, None, ["l0"], vc, device)
+
+        KVarNRuntime.impls.append(layer)
+        builder = _Builder()
+        builder._preallocate()
+        layer.bind_persistent(builder.persist, builder.qblk_cap * G + G)
+        layer._remap_lens = builder.persist.remap_lens
+        layer._plain_lens = builder.persist.plain_lens
+
+        lat_rot = torch.randn(G, R, device=device, dtype=torch.float16)
+        rope_rot = torch.randn(G, ROPE, device=device, dtype=torch.float16)
+        rec = kvarn_mla_flush(lat_rot.unsqueeze(0), rope_rot.unsqueeze(0), bits=4, sinkhorn_iters=8)
+        layer._cache.view(-1, layer._rec)[0] = rec[0]
+        builder._kvarn_step(_CAM([[0, 0, 0], [1, 1, 1]], [G, G], [1, 1], [0, G]))
+        builder.shared.block_to_slot[0] = -1  # block 0 reads as a record
+        slot_b1 = int(builder.shared.block_to_slot[1])  # the builder assigned it
+        layer._b2s_t[: builder.shared.capacity] = builder.shared.block_to_slot.to(device)
+        layer._lat_pool[slot_b1] = lat_rot
+        layer._rope_pool[slot_b1] = rope_rot
+
+        topk = layer._kvarn_topk()
+        ti = torch.arange(topk, device=device, dtype=torch.int32).view(1, 1, topk).repeat(2, 1, 1)
+        ti[1, 0, -3:] = -1
+        real_bt = torch.tensor([[0, 0, 0], [1, 1, 1]], dtype=torch.int32, device=device)
+
+        class _MD:
+            block_table = real_bt
+            slot_mapping = torch.zeros(1, dtype=torch.int64)
+
+        q = torch.randn(2, 1, R, device=device, dtype=torch.bfloat16)
+        q_pe = torch.randn(2, 1, ROPE, device=device, dtype=torch.bfloat16)
+        asq = torch.tensor([1, 2], dtype=torch.int32, device=device)  # cumulative
+
+        # The validated remap path (wrapper op, offset lens).
+        out_remap = layer._topk_remap_attention(q, q_pe, ti, _MD, asq, num_reqs=2, rows_per_req=1)
+        # The fused op: concatenated query, REAL geometry, plain lens.
+        query = torch.cat([q, q_pe], dim=-1).contiguous()
+        out_fused = torch.ops._C_ascend.kvarn_sparse_flash_attention(
+            query=query,
+            key=layer._cache.view(-1, layer._rec),
+            value=layer._cache.view(-1, layer._rec),
+            sparse_indices=ti,
+            lat_pool=layer._lat_pool,
+            rope_pool=layer._rope_pool,
+            b2s=layer._b2s_t,
+            block_table=real_bt,
+            actual_seq_lengths_query=asq,
+            actual_seq_lengths_kv=layer._plain_lens[:2],
+            scale_value=layer.scale,
+            sparse_block_size=1,
+            layout_query="TND",
+            layout_kv="PA_BSND",
+            sparse_mode=3,
+            attention_mode=2,
+            rope_head_dim=ROPE,
+            kvarn_group=G,
+            kvarn_bits=4,
+        )[0]
+        assert out_fused.shape == out_remap.shape
+        assert torch.allclose(out_fused.float(), out_remap.float(), atol=2e-2, rtol=2e-2), (
+            "fused op must agree with the validated remap path"
+        )
+
 
 class TestKVarNSinkPreserve:
     """Each request's block 0 (the attention sink: system prompt and

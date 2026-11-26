@@ -122,6 +122,9 @@ class _KVarNSFAPersistent:
         # Written by the builder every step so captured graphs read fresh
         # values at replay without any Python running.
         self.remap_lens = torch.zeros(max_reqs, dtype=torch.int32, device=device)
+        # Plain per-request bounds min(seq, topk) for the FUSED op (real
+        # token positions; the offset bounds above serve the ws remap path).
+        self.plain_lens = torch.zeros(max_reqs, dtype=torch.int32, device=device)
 
         # Host staging mirrors (pinned for cheap H2D copy_).
         self.h_pool_src = torch.zeros(self.pool_cap, dtype=torch.int64, pin_memory=True)
@@ -131,6 +134,7 @@ class _KVarNSFAPersistent:
         self.h_ws_bt = torch.zeros(max_reqs, max_bt_blocks, dtype=torch.int32, pin_memory=True)
         self.h_write_flat = torch.zeros(max_tokens, dtype=torch.int64, pin_memory=True)
         self.h_remap_lens = torch.zeros(max_reqs, dtype=torch.int32, pin_memory=True)
+        self.h_plain_lens = torch.zeros(max_reqs, dtype=torch.int32, pin_memory=True)
 
     def fill_scratch(self, G: int) -> None:
         """Point every padded entry at the scratch targets."""
@@ -148,6 +152,7 @@ class _KVarNSFAPersistent:
         self.ws_block_table.copy_(self.h_ws_bt, non_blocking=True)
         if write_len:
             self.write_flat[:write_len].copy_(self.h_write_flat[:write_len], non_blocking=True)
+        self.plain_lens.copy_(self.h_plain_lens, non_blocking=True)
 
 
 class _KVarNSharedState:
@@ -220,6 +225,8 @@ class KVarNRuntime:
 
     impls: list = []
     _ws: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+    # Bounded debug dump of the fused op's failing-signature inputs.
+    fused_dump_count: int = 0
 
     @classmethod
     def workspace(cls, rows: int, R: int, rope: int, device):

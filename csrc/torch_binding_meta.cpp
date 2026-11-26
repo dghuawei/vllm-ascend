@@ -727,6 +727,38 @@ void kvarn_gather_dequant_meta(
     return;
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor> kvarn_sparse_flash_attention_meta(
+    const at::Tensor &query,
+    const at::Tensor &key,
+    const at::Tensor &value,
+    const at::Tensor &sparse_indices,
+    const at::Tensor &lat_pool,
+    const at::Tensor &rope_pool,
+    const at::Tensor &b2s,
+    const c10::optional<at::Tensor> &block_table,
+    const c10::optional<at::Tensor> &actual_seq_lengths_query,
+    const c10::optional<at::Tensor> &actual_seq_lengths_kv,
+    double scale_value,
+    int64_t sparse_block_size,
+    c10::string_view layout_query,
+    c10::string_view layout_kv,
+    int64_t sparse_mode,
+    int64_t pre_tokens,
+    int64_t next_tokens,
+    int64_t attention_mode,
+    int64_t rope_head_dim,
+    bool return_softmax_lse,
+    int64_t kvarn_group,
+    int64_t kvarn_bits)
+{
+    auto outSize = query.sizes().vec();
+    outSize.back() = 512; // the concatenated rope half is dropped
+    return std::tuple<at::Tensor, at::Tensor, at::Tensor>(
+        at::empty(outSize, query.options()),
+        at::empty({0}, query.options().dtype(at::kFloat)),
+        at::empty({0}, query.options().dtype(at::kFloat)));
+}
+
 at::Tensor kvarn_remapped_attention_meta(
     const at::Tensor &query,
     const at::Tensor &query_rope,
@@ -2026,6 +2058,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("kvarn_gather_dequant", &vllm_ascend::meta::kvarn_gather_dequant_meta);
     // kvarn_remapped_attention
     ops.impl("kvarn_remapped_attention", &vllm_ascend::meta::kvarn_remapped_attention_meta);
+    // kvarn_sparse_flash_attention
+    ops.impl("kvarn_sparse_flash_attention", &vllm_ascend::meta::kvarn_sparse_flash_attention_meta);
     // npu_sign_bits_pack
     ops.impl("npu_sign_bits_pack", &vllm_ascend::meta::npu_sign_bits_pack_meta);
     // CopyAndExpandEagleInputs

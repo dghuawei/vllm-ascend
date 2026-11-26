@@ -454,9 +454,12 @@ class AscendKVarNSFAMetadataBuilder(AttentionMetadataBuilder):
         topk = self.topk
         pad = ((topk + KVARN_REMAP_BS - 1) // KVARN_REMAP_BS) * KVARN_REMAP_BS
         h_lens = p.h_remap_lens
+        h_plain = p.h_plain_lens
         h_lens.zero_()
+        h_plain.zero_()
         for b, s in enumerate(seq_lens):
             h_lens[b] = b * pad + (s if s < topk else topk)
+            h_plain[b] = s if s < topk else topk
         p.remap_lens.copy_(h_lens, non_blocking=True)
 
         # 4b) write plan: flat pool rows for this step's tokens. The chain is
