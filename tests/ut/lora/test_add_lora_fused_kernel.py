@@ -82,12 +82,6 @@ def _make_wrapper() -> PunicaWrapperNPU:
     """Bare wrapper: decode dispatch, fused kernel enabled, flags only."""
     wrapper = object.__new__(_BareWrapper)
     wrapper._no_lora_cpu = torch.tensor(False, dtype=torch.bool)
-    # gmm-vs-not and fast-kernel-enabled are process-wide C++ statics now;
-    # set once here since this test bypasses __init__. A threshold this
-    # high keeps every batch size in BATCH_SWEEP on the decode/fused
-    # dispatch, matching the old _use_gmm_shrink_cpu=False; the fast kernel
-    # stays enabled, matching the old _use_add_lora_cpu=True.
-    torch.ops._C_ascend.set_lora_gmm_threshold(1 << 30)
     torch.ops._C_ascend.set_lora_fast_kernel_enabled(True)
     return wrapper
 

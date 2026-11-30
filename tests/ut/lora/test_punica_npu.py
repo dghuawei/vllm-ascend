@@ -42,11 +42,10 @@ def _make_wrapper(
     wrapper.sgmv_expand_slice = Mock()
     # CPU no_lora tensor consumed by the opaque LoRA ops (see
     # update_metadata). gmm-vs-not and fast-kernel-enabled are process-wide
-    # C++ statics now (set once via torch.ops._C_ascend.set_lora_gmm_threshold/
+    # C++ statics now (set once via torch.ops._C_ascend.set_lora_gmm_work_threshold/
     # set_lora_fast_kernel_enabled), not per-wrapper tensors -- tests that
     # care which branch add_lora_fused_moe takes set the threshold directly.
     wrapper._no_lora_cpu = torch.tensor(no_lora, dtype=torch.bool)
-    wrapper._prefill_meta_ready = bool(is_prefill)
     # prefill_metadata is a read-only property computed from the fields above.
     # PunicaWrapperBase exposes these as read-only properties.
     wrapper.batch_size = 1
@@ -207,10 +206,7 @@ def test_add_lora_fused_moe_requires_group_list() -> None:
 
 def test_add_lora_fused_moe_decode_routes_to_fused_add_lora_op() -> None:
     wrapper = _make_wrapper()
-    # Keep this call's token count under the gmm threshold, matching what a
-    # real caller (e.g. the decode aux-stream overlap path) would have
-    # already confirmed before reusing combined_idx as group_list.
-    torch.ops._C_ascend.set_lora_gmm_threshold(1 << 30)
+    torch.ops._C_ascend.set_lora_gmm_work_threshold(1 << 62)
     a = torch.ones(2, 4, 2, 8)
     b = torch.ones(2, 4, 8, 2)
     combined_idx = build_combined_lora_idx_allgather(
