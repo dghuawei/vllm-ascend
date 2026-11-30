@@ -3758,6 +3758,10 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def("set_lora_fast_kernel_enabled(bool enabled) -> ()");
     ops.impl("set_lora_fast_kernel_enabled", &vllm_ascend::set_lora_fast_kernel_enabled);
 
+    // The MoE overlap scheduler queries the work rule inside the MoE forward op.
+    ops.def("lora_prefers_gmm(int num_tokens, int width, int rank) -> bool");
+    ops.impl("lora_prefers_gmm", &vllm_ascend::lora_prefers_gmm);
+
     // fused w13 epilogue: delta add + swiglu + per-token int8 quant
     ops.def(
         "lora_add_swiglu_quant_fused(Tensor gate_up, Tensor? delta=None, float swiglu_limit=0.0)"

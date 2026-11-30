@@ -91,16 +91,11 @@ def _lora_overlap_eligible(
     wrapper = getattr(lora_context, "punica_wrapper", None)
     if wrapper is None:
         return None
-    # Same work rule as the C++ dispatcher. num_tokens is the expert-expanded
-    # row count and max_lora_rank upper-bounds every active adapter's rank,
-    # so this over-estimates the op's work and only ever disables overlap
-    # when the gmm kernel might fire -- the overlap variants require the
-    # fast/bgmv kernels.
-    from vllm_ascend.lora.punica_npu import lora_prefers_gmm_by_work
-
+    # Inside the MoE forward op these are concrete expert-expanded sizes.
+    # Use the configured rank as an upper bound for the shrink's work.
     lora_config = getattr(wrapper, "lora_config", None)
     rank = lora_config.max_lora_rank if lora_config is not None else 1
-    if lora_prefers_gmm_by_work(num_tokens, hidden_width, rank):
+    if torch.ops._C_ascend.lora_prefers_gmm(num_tokens, hidden_width, rank):
         return None  # gmm-sized batches keep the sequential path
     if getattr(lora_context, "fully_sharded", False):
         # FS+EP is invalid upstream; FS under TP runs the two-op path whose

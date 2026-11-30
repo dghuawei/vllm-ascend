@@ -6,30 +6,12 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
-from vllm.logger import logger
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
 
 from vllm_ascend import envs
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.utils import refresh_all_lora_classes
 from vllm_ascend.utils import get_ascend_device_type
-
-# Mirrors kLoraGmmWorkThreshold in csrc/torch_binding.cpp: the opaque ops
-# prefer the gmm kernel once an apply's work -- rows * width * rank --
-# exceeds this many entries.
-LORA_GMM_WORK_THRESHOLD = 128 * 1024 * 1024
-
-
-def lora_prefers_gmm_by_work(rows: int, width: int, rank: int) -> bool:
-    """The same work rule the C++ dispatcher applies inside the opaque ops.
-
-    HOST-SIDE USE ONLY (metadata prep, overlap eligibility): never call
-    this from inside a Dynamo-compiled region, where the size inputs are
-    symints and the result would be baked per compiled artifact (BACKED
-    symints, evaluate_guards=False) instead of following the real batch.
-    """
-    return rows * width * rank > LORA_GMM_WORK_THRESHOLD
-
 
 def build_combined_lora_idx_allgather(
     token_lora_mapping: torch.Tensor,
@@ -99,11 +81,6 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         # which update_metadata uses to skip the gmm prefill metadata build.
         self.max_batches = max_batches
 
-        logger.warning(
-            "LoRA gmm kernels enabled for applies with more than %d work entries "
-            "(rows * width * rank); smaller applies use the in-tree fast/bgmv path.",
-            LORA_GMM_WORK_THRESHOLD,
-        )
         torch.ops._C_ascend.set_lora_fast_kernel_enabled(bool(envs.VLLM_ASCEND_ENABLE_ADD_LORA_KERNEL))
 
     def update_metadata(
@@ -157,7 +134,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         Performs GEMM for multiple slices of lora_a. The kernel (gmm /
         the in-tree small-batch kernel / plain bgmv) is chosen inside the
         opaque op from tensor shape alone: the gmm-vs-not regime is the
-        work rule (rows * width * rank over LORA_GMM_WORK_THRESHOLD),
+        work rule (rows * width * rank over the GMM threshold),
         applied by the C++ to the real shapes of each call. It must NOT
         be computed here from x.size(...): this runs inside the Dynamo-
         compiled region, where a symint-derived bool gets baked per
