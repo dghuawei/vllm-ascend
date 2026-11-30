@@ -1,14 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import os
-
 import torch
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
-from vllm.logger import logger
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
 
 from vllm_ascend import envs
@@ -80,17 +77,6 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self.sgmv_shrink = sgmv_shrink
 
         self._no_lora_cpu = torch.tensor(True, dtype=torch.bool)
-        self._prefill_meta_ready = False
-
-        self.gmm_threshold = (
-            int(os.environ["LORA_GMM_THRESHOLD"]) if "LORA_GMM_THRESHOLD" in os.environ else max_batches
-        )
-        logger.warning(
-            "LoRA gmm kernels enabled for batches with > %d tokens (LORA_GMM_THRESHOLD); "
-            "batches at or below this size use the bgmv path.",
-            self.gmm_threshold,
-        )
-        torch.ops._C_ascend.set_lora_gmm_threshold(self.gmm_threshold)
         torch.ops._C_ascend.set_lora_fast_kernel_enabled(bool(envs.VLLM_ASCEND_ENABLE_ADD_LORA_KERNEL))
 
     def update_metadata(
@@ -101,8 +87,6 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         vocab_size,
         **kwargs,
     ) -> None:
-        # TODO: when all prefill requests will be served with GMM,
-        # switch to self._update_base_metadata
         super().update_metadata(
             mapping,
             lora_index_to_id,
@@ -111,20 +95,11 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             **kwargs,
         )
 
-        token_num = len(mapping.index_mapping)
-        gmm_enabled = bool(torch.ops._C_ascend.lora_gmm_dispatch(token_num))
-
-        if gmm_enabled:
-            # TODO: two metadata calls issue
-            self._update_prefill_metadata(self.token_lora_indices)
-            self.no_lora = bool(self.no_lora)
-        else:
-            self.no_lora = not any(mapping.index_mapping)
-
+        self._update_prefill_metadata(self.token_lora_indices)
+        self.no_lora = bool(self.no_lora)
         self._no_lora_cpu.fill_(self.no_lora)
 
         self.is_prefill = bool(getattr(mapping, "is_prefill", True))
-        self._prefill_meta_ready = gmm_enabled
 
     def add_shrink(
         self,
@@ -228,10 +203,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         if self.no_lora:
             return
         x = x.to(torch.float32)
-        if self._prefill_meta_ready:
-            self.sgmv_expand(x, lora_b_stacked, y, *self.prefill_metadata, add_inputs)
-        else:
-            self.bgmv_expand(x, lora_b_stacked, y, self.token_lora_indices, add_inputs)
+        self.sgmv_expand(x, lora_b_stacked, y, *self.prefill_metadata, add_inputs)
 
     def add_lora(
         self,
