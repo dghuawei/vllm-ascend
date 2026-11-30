@@ -33,13 +33,13 @@ R2_LOC = 16 // TP  # narrow-shard case (forces gmm dispatch)
 
 def _make_wrapper(gmm: bool, num_tokens: int) -> PunicaWrapperNPU:
     """num_tokens: the T this call will actually use. gmm/not-gmm is a
-    process-wide C++ static derived purely from token count now (see
-    lora_dispatch_kernel in torch_binding.cpp); set the threshold so this
-    call's T lands on the requested side, instead of forcing a flag value
-    directly -- there is no such flag any more."""
+    process-wide C++ work threshold now (rows * width * rank, see
+    lora_dispatch_kernel in torch_binding.cpp); set it so this call's work
+    lands on the requested side, instead of forcing a flag value directly
+    -- there is no such flag any more."""
     wrapper = object.__new__(PunicaWrapperNPU)
     wrapper._no_lora_cpu = torch.tensor(False, dtype=torch.bool)
-    torch.ops._C_ascend.set_lora_gmm_threshold(num_tokens - 1 if gmm else num_tokens)
+    torch.ops._C_ascend.set_lora_gmm_work_threshold(0 if gmm else (1 << 62))
     # This file tests the gmm/bgmv split specifically; keep the in-tree
     # fast kernel out of the picture entirely.
     torch.ops._C_ascend.set_lora_fast_kernel_enabled(False)
