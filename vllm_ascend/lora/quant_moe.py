@@ -82,15 +82,26 @@ def _lora_delta_buffer(rows, width, dtype, device) -> torch.Tensor:
     return buf
 
 
-def _lora_overlap_eligible(lora_context, comm_type, num_tokens: int) -> str | None:
+def _lora_overlap_eligible(
+    lora_context, comm_type, num_tokens: int, hidden_width: int
+) -> str | None:
     """Pick the aux-stream overlap variant for this batch, or None."""
     if not envs.VLLM_ASCEND_LORA_MOE_OVERLAP or comm_type != MoECommType.ALLGATHER:
         return None
     wrapper = getattr(lora_context, "punica_wrapper", None)
     if wrapper is None:
         return None
-    if bool(torch.ops._C_ascend.lora_gmm_dispatch(num_tokens)):
-        return None  # decode only; prefill keeps the sequential gmm path
+    # Same work rule as the C++ dispatcher. num_tokens is the expert-expanded
+    # row count and max_lora_rank upper-bounds every active adapter's rank,
+    # so this over-estimates the op's work and only ever disables overlap
+    # when the gmm kernel might fire -- the overlap variants require the
+    # fast/bgmv kernels.
+    from vllm_ascend.lora.punica_npu import lora_prefers_gmm_by_work
+
+    lora_config = getattr(wrapper, "lora_config", None)
+    rank = lora_config.max_lora_rank if lora_config is not None else 1
+    if lora_prefers_gmm_by_work(num_tokens, hidden_width, rank):
+        return None  # gmm-sized batches keep the sequential path
     if getattr(lora_context, "fully_sharded", False):
         # FS+EP is invalid upstream; FS under TP runs the two-op path whose
         # collective must sit between shrink and expand -> phase variant
@@ -278,7 +289,9 @@ def _apply_dynamic_int8_moe_lora(
 
     input_dtype = hidden_states.dtype
 
-    overlap_variant = _lora_overlap_eligible(lora_context, comm_type, hidden_states.shape[0])
+    overlap_variant = _lora_overlap_eligible(
+        lora_context, comm_type, hidden_states.shape[0], hidden_states.shape[1]
+    )
     if overlap_variant is not None:
         apply_overlap = (
             _apply_dynamic_int8_moe_lora_overlap_phase

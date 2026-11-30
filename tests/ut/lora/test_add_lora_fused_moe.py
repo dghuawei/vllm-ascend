@@ -34,11 +34,12 @@ def _make_wrapper():
     wrapper._no_lora_cpu = torch.tensor(False, dtype=torch.bool)
     # The gmm-vs-not and fast-kernel-enabled decisions are process-wide C++
     # statics now, set once here since this test bypasses __init__: keep
-    # this test's row counts below the gmm threshold (matching the old
-    # _use_moe_gmm_cpu=False) and the fast kernel enabled (matching the old
-    # _use_add_lora_cpu=True), so the single-op shrink+expand path below
-    # takes the in-tree fused kernel, not gmm or plain bgmv.
-    torch.ops._C_ascend.set_lora_gmm_threshold(1 << 30)
+    # this test's work (rows * width * rank) below the gmm work threshold
+    # (matching the old _use_moe_gmm_cpu=False) and the fast kernel enabled
+    # (matching the old _use_add_lora_cpu=True), so the single-op
+    # shrink+expand path below takes the in-tree fused kernel, not gmm or
+    # plain bgmv.
+    torch.ops._C_ascend.set_lora_gmm_work_threshold(1 << 62)
     torch.ops._C_ascend.set_lora_fast_kernel_enabled(True)
     from vllm_ascend.lora.lora_ops import (
         bgmv_expand_slice,

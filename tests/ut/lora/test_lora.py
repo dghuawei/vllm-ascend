@@ -161,12 +161,12 @@ def test_has_lora_follows_batch_metadata() -> None:
 )
 def test_decode_metadata_refreshes_no_lora(index_mapping, expected_no_lora) -> None:
     wrapper = object.__new__(PunicaWrapperNPU)
-    # update_metadata reads the CPU no_lora tensor allocated in __init__ and
-    # queries the process-wide gmm threshold via torch.ops._C_ascend; this
-    # test bypasses __init__, so provision the tensor directly and set the
-    # threshold explicitly. A decode-size batch must take the bgmv branch,
-    # so keep the threshold out of reach.
-    torch.ops._C_ascend.set_lora_gmm_threshold(1 << 30)
+    # update_metadata reads the CPU no_lora tensor and the max_batches
+    # bound allocated in __init__; this test bypasses __init__, so provision
+    # both directly. A decode-size batch (<= max_batches tokens) cannot
+    # reach the gmm work threshold, so it must skip the prefill metadata
+    # build and take the cheap no_lora branch.
+    wrapper.max_batches = 8
     wrapper._no_lora_cpu = torch.tensor(True, dtype=torch.bool)
     wrapper._moe_lora_id_cpu = torch.tensor(0, dtype=torch.long)
     mapping = SimpleNamespace(index_mapping=index_mapping)

@@ -61,14 +61,14 @@ at::Tensor sgmv_expand_meta(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_
 
 void add_lora_dense_shrink_meta(at::Tensor y, at::Tensor x, std::vector<at::Tensor> lora_a,
                                 at::Tensor lora_indices, at::Tensor seq_len,
-                                at::Tensor token_lora_indices, double scale, at::Tensor no_lora,
-                                int64_t group_list_type = 1) {}
+                                at::Tensor token_lora_indices, double scale,
+                                at::Tensor no_lora, int64_t group_list_type = 1) {}
 
 void add_lora_dense_expand_meta(at::Tensor out, at::Tensor y, std::vector<at::Tensor> lora_b,
                                 at::Tensor lora_indices, at::Tensor seq_len,
                                 at::Tensor token_lora_indices, std::vector<int64_t> output_slices,
-                                int64_t offset_start, bool add_inputs, at::Tensor no_lora,
-                                int64_t group_list_type = 1) {}
+                                int64_t offset_start, bool add_inputs,
+                                at::Tensor no_lora, int64_t group_list_type = 1) {}
 
 std::tuple<std::vector<at::Tensor>, bool> add_lora_moe_shrink_meta(
     at::Tensor x, std::vector<at::Tensor> lora_a, at::Tensor combined_idx, at::Tensor group_list,
@@ -83,14 +83,9 @@ void add_lora_moe_expand_meta(at::Tensor y, std::vector<at::Tensor> buffers,
                               int64_t offset_start, bool add_inputs, bool used_gmm,
                               at::Tensor no_lora, int64_t group_list_type = 1) {}
 
-void set_lora_gmm_threshold_meta(int64_t threshold) {}
+void set_lora_gmm_work_threshold_meta(int64_t threshold) {}
 
 void set_lora_fast_kernel_enabled_meta(bool enabled) {}
-
-bool lora_gmm_dispatch_meta(int64_t num_tokens)
-{
-    return false;
-}
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> lora_add_swiglu_quant_fused_meta(
     const at::Tensor &gate_up, const c10::optional<at::Tensor> &delta, double swiglu_limit = 0.0)
@@ -1940,9 +1935,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("add_lora_dense_expand", &vllm_ascend::meta::add_lora_dense_expand_meta);
     ops.impl("add_lora_moe_shrink", &vllm_ascend::meta::add_lora_moe_shrink_meta);
     ops.impl("add_lora_moe_expand", &vllm_ascend::meta::add_lora_moe_expand_meta);
-    ops.impl("set_lora_gmm_threshold", &vllm_ascend::meta::set_lora_gmm_threshold_meta);
+    ops.impl("set_lora_gmm_work_threshold", &vllm_ascend::meta::set_lora_gmm_work_threshold_meta);
     ops.impl("set_lora_fast_kernel_enabled", &vllm_ascend::meta::set_lora_fast_kernel_enabled_meta);
-    ops.impl("lora_gmm_dispatch", &vllm_ascend::meta::lora_gmm_dispatch_meta);
     ops.impl("lora_add_swiglu_quant_fused", &vllm_ascend::meta::lora_add_swiglu_quant_fused_meta);
     ops.impl("build_combined_lora_idx_allgather", &vllm_ascend::meta::build_combined_lora_idx_allgather_meta);
     // MLA preprocess

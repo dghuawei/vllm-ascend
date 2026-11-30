@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import os
-
 import torch
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
@@ -15,6 +13,22 @@ from vllm_ascend import envs
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.utils import refresh_all_lora_classes
 from vllm_ascend.utils import get_ascend_device_type
+
+# Mirrors kLoraGmmWorkThreshold in csrc/torch_binding.cpp: the opaque ops
+# prefer the gmm kernel once an apply's work -- rows * width * rank --
+# exceeds this many entries.
+LORA_GMM_WORK_THRESHOLD = 128 * 1024 * 1024
+
+
+def lora_prefers_gmm_by_work(rows: int, width: int, rank: int) -> bool:
+    """The same work rule the C++ dispatcher applies inside the opaque ops.
+
+    HOST-SIDE USE ONLY (metadata prep, overlap eligibility): never call
+    this from inside a Dynamo-compiled region, where the size inputs are
+    symints and the result would be baked per compiled artifact (BACKED
+    symints, evaluate_guards=False) instead of following the real batch.
+    """
+    return rows * width * rank > LORA_GMM_WORK_THRESHOLD
 
 
 def build_combined_lora_idx_allgather(
@@ -81,16 +95,15 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
         self._no_lora_cpu = torch.tensor(True, dtype=torch.bool)
         self._prefill_meta_ready = False
+        # Pure-decode batches carry at most one token per running sequence,
+        # which update_metadata uses to skip the gmm prefill metadata build.
+        self.max_batches = max_batches
 
-        self.gmm_threshold = (
-            int(os.environ["LORA_GMM_THRESHOLD"]) if "LORA_GMM_THRESHOLD" in os.environ else max_batches
-        )
         logger.warning(
-            "LoRA gmm kernels enabled for batches with > %d tokens (LORA_GMM_THRESHOLD); "
-            "batches at or below this size use the bgmv path.",
-            self.gmm_threshold,
+            "LoRA gmm kernels enabled for applies with more than %d work entries "
+            "(rows * width * rank); smaller applies use the in-tree fast/bgmv path.",
+            LORA_GMM_WORK_THRESHOLD,
         )
-        torch.ops._C_ascend.set_lora_gmm_threshold(self.gmm_threshold)
         torch.ops._C_ascend.set_lora_fast_kernel_enabled(bool(envs.VLLM_ASCEND_ENABLE_ADD_LORA_KERNEL))
 
     def update_metadata(
@@ -112,7 +125,13 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         )
 
         token_num = len(mapping.index_mapping)
-        gmm_enabled = bool(torch.ops._C_ascend.lora_gmm_dispatch(token_num))
+        # The opaque ops pick gmm by work (rows * width * rank), which only a
+        # prefill-sized batch can reach: a pure-decode batch carries at most
+        # one token per running sequence (<= max_batches), and that many rows
+        # cannot cross the work threshold for any real hidden size / rank.
+        # Skip the prefill metadata build there; anything larger might run
+        # the dense gmm branch, which reads this metadata.
+        gmm_enabled = token_num > self.max_batches
 
         if gmm_enabled:
             # TODO: two metadata calls issue
@@ -135,9 +154,16 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         **kwargs,
     ):
         """
-        Performs GEMM for multiple slices of lora_a. The kernel (gmm / the
-        in-tree small-batch kernel / plain bgmv) is chosen inside the
-        opaque op from tensor shape alone.
+        Performs GEMM for multiple slices of lora_a. The kernel (gmm /
+        the in-tree small-batch kernel / plain bgmv) is chosen inside the
+        opaque op from tensor shape alone: the gmm-vs-not regime is the
+        work rule (rows * width * rank over LORA_GMM_WORK_THRESHOLD),
+        applied by the C++ to the real shapes of each call. It must NOT
+        be computed here from x.size(...): this runs inside the Dynamo-
+        compiled region, where a symint-derived bool gets baked per
+        compiled artifact (BACKED symints, evaluate_guards=False) -- an
+        artifact traced at a prefill-sized batch would freeze gmm=True
+        and capture gmm into decode aclgraphs.
 
         Semantics:
         for i in range(len(lora_a_stacked)):
@@ -260,7 +286,13 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         )
         self.add_shrink(buf, x2d, lora_a_stacked, scale, **kwargs)
         self.add_expand(
-            y2d, buf, lora_b_stacked, output_slices, offset_start=offset_start, add_inputs=add_inputs, **kwargs
+            y2d,
+            buf,
+            lora_b_stacked,
+            output_slices,
+            offset_start=offset_start,
+            add_inputs=add_inputs,
+            **kwargs,
         )
 
     def add_lora_linear(
@@ -357,8 +389,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         build it once and pass it to both.
 
         group_list must reflect the real per-expert grouping whenever the
-        batch could be large enough to trigger the GMM kernel internally
-        (checked via ``lora_gmm_dispatch``); a caller that has already
+        batch's work could trigger the GMM kernel internally (rows * width
+        * rank over the gmm work threshold); a caller that has already
         confirmed GMM can't fire for this call may pass ``combined_idx``
         again as ``group_list`` (fast-kernel/bgmv only need the per-row
         index, not a real sorted grouping).
@@ -406,8 +438,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             raise ValueError(
                 "add_lora_fused_moe requires group_list -- pass the real "
                 "per-expert group list, or combined_idx again as group_list "
-                "when the caller has already confirmed lora_gmm_dispatch is "
-                "false for this batch"
+                "when the caller has already confirmed the gmm work "
+                "threshold can't be reached for this batch"
             )
 
         n_slices = len(lora_a_stacked)

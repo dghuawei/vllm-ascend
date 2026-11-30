@@ -750,34 +750,32 @@ struct LoraDispatchMetadata {
     int64_t num_tokens;
     int64_t rank;          // -1 if not meaningful for this call
     int64_t slice_count;
-    int64_t op_width = 0;  // region width visible to this op; 0 = unknown (MoE)
+    int64_t op_width = 0;  // region width visible to this op
     bool shapes_eligible;
+    bool prefers_gmm;
 };
 
-static int64_t g_lora_gmm_threshold = std::numeric_limits<int64_t>::max();
+constexpr int64_t kLoraGmmWorkThreshold = 128 * 1024 * 1024;
+
+// Tests only: production always runs the kLoraGmmWorkThreshold default.
+static int64_t g_lora_gmm_work_threshold = kLoraGmmWorkThreshold;
 static bool g_lora_fast_kernel_enabled = true;
 
 // Fused (in-tree z1/z2) kernel comfort window. The bgmv-side caps are
 // reserved for the decode-side rule and currently unused.
-constexpr int64_t kFastKernelGmmMaxTokens = 2048;        // gmm-side: absolute T cap
-constexpr int64_t kFastKernelGmmMaxWork = 200000000;     // gmm-side: T*R*(H1+sum(H2)) cap
 constexpr int64_t kFastKernelBgmvMaxTokens = 256;        // bgmv-side: fused below, bgmv above
 constexpr int64_t kFastKernelBgmvMaxMergedTokens = 1024; // bgmv-side, merged layers like gate_up_proj
 
-static bool lora_prefers_gmm(int64_t num_tokens)
+static bool lora_prefers_gmm(int64_t num_tokens, int64_t width, int64_t rank)
 {
-    return num_tokens > g_lora_gmm_threshold;
+    const int64_t r = rank > 0 ? rank : 1;
+    return num_tokens * width * r > g_lora_gmm_work_threshold;
 }
 
 static LoraKernel lora_dispatch_kernel(const LoraDispatchMetadata &meta)
 {
-    if (lora_prefers_gmm(meta.num_tokens)) {
-        const int64_t r = meta.rank > 0 ? meta.rank : 1;
-        const bool small_work =
-            !meta.is_moe && g_lora_fast_kernel_enabled && meta.shapes_eligible &&
-            meta.op_width > 0 && meta.num_tokens <= kFastKernelGmmMaxTokens &&
-            meta.num_tokens * r * meta.op_width * 2 <= kFastKernelGmmMaxWork;
-        return small_work ? LoraKernel::kFast : LoraKernel::kGmm;
+    if (meta.prefers_gmm) {
+        return LoraKernel::kGmm;
     }
     if (g_lora_fast_kernel_enabled && meta.shapes_eligible) {
         return LoraKernel::kFast;
@@ -785,19 +783,14 @@ static LoraKernel lora_dispatch_kernel(const LoraDispatchMetadata &meta)
     return LoraKernel::kBgmv;
 }
 
-void set_lora_gmm_threshold(int64_t threshold)
+void set_lora_gmm_work_threshold(int64_t threshold)
 {
-    g_lora_gmm_threshold = threshold;
+    g_lora_gmm_work_threshold = threshold;
 }
 
 void set_lora_fast_kernel_enabled(bool enabled)
 {
     g_lora_fast_kernel_enabled = enabled;
-}
-
-bool lora_gmm_dispatch(int64_t num_tokens)
-{
-    return lora_prefers_gmm(num_tokens);
 }
 
 static bool lora_shrink_eligible(const at::Tensor& x, const std::vector<at::Tensor>& lora_a,
@@ -892,9 +885,9 @@ static bool lora_expand_eligible(const at::Tensor& out, int64_t rank,
 }
 
 void add_lora_dense_shrink(at::Tensor y, at::Tensor x, std::vector<at::Tensor> lora_a,
-                           at::Tensor lora_indices, at::Tensor seq_len,
-                           at::Tensor token_lora_indices, double scale, at::Tensor no_lora,
-                           int64_t group_list_type = 1)
+                          at::Tensor lora_indices, at::Tensor seq_len,
+                          at::Tensor token_lora_indices, double scale,
+                          at::Tensor no_lora, int64_t group_list_type = 1)
 {
     if (no_lora.item<bool>() || x.size(0) == 0) {
         return;
@@ -913,6 +906,17 @@ void add_lora_dense_shrink(at::Tensor y, at::Tensor x, std::vector<at::Tensor> l
     meta.op_width = x.size(1);
     const char* reason = nullptr;
     meta.shapes_eligible = lora_shrink_eligible(x, lora_a, /*is_moe=*/false, &reason);
+    // Decide the regime HERE, from the real tensor shapes of THIS call.
+    // A Python-side decision computed from x.size(...) inside the
+    // Dynamo-compiled region gets baked per compiled artifact (BACKED
+    // symints, evaluate_guards=False): an artifact traced at a prefill-
+    // sized batch freezes used_gmm=True and later captures decode-sized
+    // aclgraphs whose every lora apply runs the gmm kernel. The C++ runs
+    // at capture time with the true batch, so the recorded graph matches
+    // the runtime regime. The expand re-derives the rule from its own
+    // width -- the fp32 buffer contract is regime-independent, so the
+    // pair does not need to agree.
+    meta.prefers_gmm = lora_prefers_gmm(meta.num_tokens, meta.op_width, meta.rank);
 
     switch (lora_dispatch_kernel(meta)) {
     case LoraKernel::kGmm: {
@@ -953,9 +957,6 @@ void add_lora_dense_shrink(at::Tensor y, at::Tensor x, std::vector<at::Tensor> l
         break;
     }
     case LoraKernel::kFast: {
-        if (lora_prefers_gmm(meta.num_tokens)) {
-            y.zero_();
-        }
         at::Tensor idx = match_rows(token_lora_indices, x.size(0));
         auto dtype = get_dtype_from_torch(x.scalar_type());
         uint32_t batch = static_cast<uint32_t>(x.size(0));
@@ -986,8 +987,8 @@ void add_lora_dense_shrink(at::Tensor y, at::Tensor x, std::vector<at::Tensor> l
 void add_lora_dense_expand(at::Tensor out, at::Tensor y, std::vector<at::Tensor> lora_b,
                            at::Tensor lora_indices, at::Tensor seq_len,
                            at::Tensor token_lora_indices, std::vector<int64_t> output_slices,
-                           int64_t offset_start, bool add_inputs, at::Tensor no_lora,
-                           int64_t group_list_type = 1)
+                           int64_t offset_start, bool add_inputs,
+                           at::Tensor no_lora, int64_t group_list_type = 1)
 {
     if (no_lora.item<bool>()) {
         return;
@@ -1007,6 +1008,10 @@ void add_lora_dense_expand(at::Tensor out, at::Tensor y, std::vector<at::Tensor>
     meta.op_width = std::accumulate(output_slices.begin(), output_slices.end(), int64_t{0});
     const char* reason = nullptr;
     meta.shapes_eligible = lora_expand_eligible(out, rank, lora_b, output_slices, offset_start, &reason);
+    // Same work rule as the shrink, applied to the expand's own width
+    // (sum of output slices). Decided here from real shapes, never baked
+    // by Dynamo -- see add_lora_dense_shrink.
+    meta.prefers_gmm = lora_prefers_gmm(meta.num_tokens, meta.op_width, meta.rank);
 
     int64_t offset = offset_start;
     switch (lora_dispatch_kernel(meta)) {
@@ -1079,8 +1084,10 @@ std::tuple<std::vector<at::Tensor>, bool> add_lora_moe_shrink(
     meta.num_tokens = x.size(0);
     meta.rank = rank;
     meta.slice_count = n_slices;
+    meta.op_width = x.size(1);
     const char* reason = nullptr;
     meta.shapes_eligible = lora_shrink_eligible(x, lora_a, true, &reason);
+    meta.prefers_gmm = lora_prefers_gmm(meta.num_tokens, meta.op_width, meta.rank);
 
     switch (lora_dispatch_kernel(meta)) {
     case LoraKernel::kGmm: {
@@ -1154,13 +1161,9 @@ void add_lora_moe_expand(at::Tensor y, std::vector<at::Tensor> buffers,
     const char* reason = nullptr;
     meta.shapes_eligible = !used_gmm &&
         lora_expand_eligible(y, rank, lora_b, output_slices, offset_start, &reason);
+    meta.prefers_gmm = used_gmm; // follow the shrink's regime decision
 
-    const LoraKernel kernel = lora_dispatch_kernel(meta);
-    TORCH_CHECK((kernel == LoraKernel::kGmm) == used_gmm,
-                "add_lora_moe_expand: used_gmm no longer matches the live gmm threshold "
-                "for this token count -- shrink and expand must agree");
-
-    switch (kernel) {
+    switch (lora_dispatch_kernel(meta)) {
     case LoraKernel::kGmm: {
         const bool covers_y = offset_start == 0 &&
             std::accumulate(output_slices.begin(), output_slices.end(), int64_t{0}) == y.size(1);
@@ -3720,7 +3723,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "            int slice_offset, int slice_size) -> Tensor");
     ops.impl("sgmv_expand", torch::kPrivateUse1, &vllm_ascend::sgmv_expand);
 
-   ops.def(
+    ops.def(
         "add_lora_dense_shrink(Tensor(a!) y, Tensor x, Tensor[] lora_a, Tensor lora_indices,"
         "                      Tensor seq_len, Tensor token_lora_indices, float scale,"
         "                      Tensor no_lora, int group_list_type=1) -> ()");
@@ -3746,17 +3749,14 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                    int group_list_type=1) -> ()");
     ops.impl("add_lora_moe_expand", torch::kPrivateUse1, &vllm_ascend::add_lora_moe_expand);
 
-    // One-time setters (process constants, never re-read/passed per call)
-    // and the thin Python-facing gmm/not query update_metadata needs before
-    // any specific layer's tensors are in scope.
-    ops.def("set_lora_gmm_threshold(int threshold) -> ()");
-    ops.impl("set_lora_gmm_threshold", &vllm_ascend::set_lora_gmm_threshold);
+    // One-time setters (process constants, never re-read/passed per call).
+    // set_lora_gmm_work_threshold is a test hook: production always runs
+    // the kLoraGmmWorkThreshold default.
+    ops.def("set_lora_gmm_work_threshold(int threshold) -> ()");
+    ops.impl("set_lora_gmm_work_threshold", &vllm_ascend::set_lora_gmm_work_threshold);
 
     ops.def("set_lora_fast_kernel_enabled(bool enabled) -> ()");
     ops.impl("set_lora_fast_kernel_enabled", &vllm_ascend::set_lora_fast_kernel_enabled);
-
-    ops.def("lora_gmm_dispatch(int num_tokens) -> bool");
-    ops.impl("lora_gmm_dispatch", &vllm_ascend::lora_gmm_dispatch);
 
     // fused w13 epilogue: delta add + swiglu + per-token int8 quant
     ops.def(
