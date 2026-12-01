@@ -89,8 +89,12 @@ def _lora_overlap_eligible(lora_context, comm_type, num_tokens: int) -> str | No
     wrapper = getattr(lora_context, "punica_wrapper", None)
     if wrapper is None:
         return None
-    if bool(torch.ops._C_ascend.lora_gmm_dispatch(num_tokens)):
-        return None  # decode only; prefill keeps the sequential gmm path
+    # Both applies must stay below the GMM cutoff because the delta path
+    # passes per-row indices in place of the expert group list.
+    for weights in (lora_context.w13_lora_a_stacked, lora_context.w2_lora_a_stacked):
+        rank, width = weights[0].shape[-2:]
+        if torch.ops._C_ascend.lora_prefers_gmm(num_tokens, width, rank):
+            return None
     if getattr(lora_context, "fully_sharded", False):
         # FS+EP is invalid upstream; FS under TP runs the two-op path whose
         # collective must sit between shrink and expand -> phase variant

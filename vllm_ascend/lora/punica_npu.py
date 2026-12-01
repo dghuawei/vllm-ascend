@@ -330,7 +330,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
         group_list must reflect the real per-expert grouping whenever the
         batch could be large enough to trigger the GMM kernel internally
-        (checked via ``lora_gmm_dispatch``); a caller that has already
+        (checked via ``lora_prefers_gmm``); a caller that has already
         confirmed GMM can't fire for this call may pass ``combined_idx``
         again as ``group_list`` (fast-kernel/bgmv only need the per-row
         index, not a real sorted grouping).
@@ -378,7 +378,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             raise ValueError(
                 "add_lora_fused_moe requires group_list -- pass the real "
                 "per-expert group list, or combined_idx again as group_list "
-                "when the caller has already confirmed lora_gmm_dispatch is "
+                "when the caller has already confirmed lora_prefers_gmm is "
                 "false for this batch"
             )
 

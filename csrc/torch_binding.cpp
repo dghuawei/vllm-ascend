@@ -764,7 +764,7 @@ static bool g_lora_fast_kernel_enabled = true;
 constexpr int64_t kFastKernelBgmvMaxTokens = 256;        // bgmv-side: fused below, bgmv above
 constexpr int64_t kFastKernelBgmvMaxMergedTokens = 1024; // bgmv-side, merged layers like gate_up_proj
 
-static bool lora_prefers_gmm(int64_t num_tokens)
+static bool lora_prefers_gmm(int64_t num_tokens, int64_t width, int64_t rank)
 {
     const int64_t r = rank > 0 ? rank : 1;
     return num_tokens * width * r > g_lora_gmm_work_threshold;
