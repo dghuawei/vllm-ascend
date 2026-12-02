@@ -742,7 +742,7 @@ static uint32_t CliAivNum()
 }
 
 enum class LoraOpKind : int8_t { kShrink, kExpand };
-enum class LoraKernel : int8_t { kGmm, kFast, kBgmv };
+enum class LoraKernel : int8_t { kGmm, kFast, kBgmv, kMatmul };
 
 struct LoraDispatchMetadata {
     LoraOpKind kind;
@@ -753,6 +753,7 @@ struct LoraDispatchMetadata {
     int64_t op_width = 0;  // region width visible to this op
     bool shapes_eligible;
     bool prefers_gmm;
+    bool use_matmul = false;
 };
 
 constexpr int64_t kLoraGmmWorkThreshold = 128 * 1024 * 1024;
@@ -772,6 +773,9 @@ static bool lora_prefers_gmm(int64_t num_tokens, int64_t width, int64_t rank)
 
 static LoraKernel lora_dispatch_kernel(const LoraDispatchMetadata &meta)
 {
+    if (!meta.is_moe && meta.use_matmul) {
+        return LoraKernel::kMatmul;
+    }
     if (meta.prefers_gmm) {
         return LoraKernel::kGmm;
     }
@@ -779,6 +783,18 @@ static LoraKernel lora_dispatch_kernel(const LoraDispatchMetadata &meta)
         return LoraKernel::kFast;
     }
     return LoraKernel::kBgmv;
+}
+
+constexpr int64_t kLoraMatmulWorkThreshold = 1LL << 25;
+
+static bool lora_prefers_matmul(const LoraDispatchMetadata& meta, int64_t slots)
+{
+    return slots == 1 && meta.num_tokens * meta.op_width * meta.rank >= kLoraMatmulWorkThreshold;
+}
+
+static at::Tensor slot_zero_matrix(const at::Tensor& weight)
+{
+    return weight.select(0, 0).select(0, 0).transpose(0, 1);
 }
 
 void set_lora_gmm_work_threshold(int64_t threshold)
@@ -905,8 +921,21 @@ void add_lora_dense_shrink(at::Tensor y, at::Tensor x, std::vector<at::Tensor> l
     const char* reason = nullptr;
     meta.shapes_eligible = lora_shrink_eligible(x, lora_a, /*is_moe=*/false, &reason);
     meta.prefers_gmm = lora_prefers_gmm(meta.num_tokens, meta.op_width, meta.rank);
+    meta.use_matmul = n_slices > 0 && lora_prefers_matmul(meta, lora_a[0].size(0));
 
     switch (lora_dispatch_kernel(meta)) {
+    case LoraKernel::kMatmul: {
+        auto rows = match_rows(token_lora_indices, meta.num_tokens);
+        auto inactive = rows.ne(0).unsqueeze(1);
+        for (int64_t s = 0; s < n_slices; ++s) {
+            auto result = at::mm(x.to(lora_a[s].scalar_type()), slot_zero_matrix(lora_a[s])).to(y.scalar_type());
+            if (scale != 1.0) {
+                result.mul_(scale);
+            }
+            y.select(0, s).copy_(result.masked_fill_(inactive, 0));
+        }
+        break;
+    }
     case LoraKernel::kGmm: {
        y.zero_();
         std::vector<at::Tensor> gws;
@@ -997,9 +1026,28 @@ void add_lora_dense_expand(at::Tensor out, at::Tensor y, std::vector<at::Tensor>
     const char* reason = nullptr;
     meta.shapes_eligible = lora_expand_eligible(out, rank, lora_b, output_slices, offset_start, &reason);
     meta.prefers_gmm = lora_prefers_gmm(meta.num_tokens, meta.op_width, meta.rank);
+    meta.use_matmul = n_slices > 0 && lora_prefers_matmul(meta, lora_b[0].size(0));
 
     int64_t offset = offset_start;
     switch (lora_dispatch_kernel(meta)) {
+    case LoraKernel::kMatmul: {
+        auto rows = match_rows(token_lora_indices, meta.num_tokens);
+        auto inactive = rows.ne(0).unsqueeze(1);
+        for (int64_t s = 0; s < n_slices; ++s) {
+            const int64_t size = output_slices[s];
+            auto source = y.select(0, s).to(lora_b[s].scalar_type());
+            auto result = at::mm(source, slot_zero_matrix(lora_b[s])).to(out.scalar_type());
+            result.masked_fill_(inactive, 0);
+            auto target = out.slice(1, offset, offset + size);
+            if (add_inputs) {
+                target.add_(result);
+            } else {
+                target.copy_(result);
+            }
+            offset += size;
+        }
+        break;
+    }
     case LoraKernel::kGmm: {
         for (int64_t s = 0; s < n_slices; ++s) {
             int64_t size = output_slices[s];
@@ -1075,6 +1123,8 @@ std::tuple<std::vector<at::Tensor>, bool> add_lora_moe_shrink(
     meta.prefers_gmm = lora_prefers_gmm(meta.num_tokens, meta.op_width, meta.rank);
 
     switch (lora_dispatch_kernel(meta)) {
+    case LoraKernel::kMatmul:
+        TORCH_INTERNAL_ASSERT(false, "dense matmul selected for MoE LoRA shrink");
     case LoraKernel::kGmm: {
         const int64_t L = lora_a[0].size(0);
         const at::ScalarType buf_dtype = fully_sharded ? at::kFloat : lora_a[0].scalar_type();
@@ -1149,6 +1199,8 @@ void add_lora_moe_expand(at::Tensor y, std::vector<at::Tensor> buffers,
     meta.prefers_gmm = used_gmm; // follow the shrink's regime decision
 
     switch (lora_dispatch_kernel(meta)) {
+    case LoraKernel::kMatmul:
+        TORCH_INTERNAL_ASSERT(false, "dense matmul selected for MoE LoRA expand");
     case LoraKernel::kGmm: {
         const bool covers_y = offset_start == 0 &&
             std::accumulate(output_slices.begin(), output_slices.end(), int64_t{0}) == y.size(1);
