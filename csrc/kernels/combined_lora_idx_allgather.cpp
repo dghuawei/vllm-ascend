@@ -24,11 +24,11 @@
  *
  * Constraints:
  *   - the kernel is launched after aten producers on the same stream (the
- *     add_lora z1/z2 pattern); an aten op consuming the output of a
+ *     add_lora shrink/expand pattern); an aten op consuming the output of a
  *     raw-launched kernel is not stream-ordered, so keys/argsort stay aten
  *   - GM outputs must be vectorized UB->GM DataCopy/DataCopyPad writes;
  *     GlobalTensor::SetValue GM stores are unreliable on this stack. GM
- *     scalar loads (GetValue) are fine (same pattern as add_lora_z1's index
+ *     scalar loads (GetValue) are fine (same pattern as lora_shrink's index
  *     reads)
  *   - static shapes only; graph-capturable
  *

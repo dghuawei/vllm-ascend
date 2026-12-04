@@ -760,7 +760,7 @@ constexpr int64_t kLoraGmmWorkThreshold = 128 * 1024 * 1024;
 static int64_t g_lora_gmm_work_threshold = kLoraGmmWorkThreshold;
 static bool g_lora_fast_kernel_enabled = true;
 
-// Fused (in-tree z1/z2) kernel comfort window. The bgmv-side caps are
+// Fused (in-tree shrink/expand) kernel comfort window. The bgmv-side caps are
 // reserved for the decode-side rule and currently unused.
 constexpr int64_t kFastKernelBgmvMaxTokens = 256;        // bgmv-side: fused below, bgmv above
 constexpr int64_t kFastKernelBgmvMaxMergedTokens = 1024; // bgmv-side, merged layers like gate_up_proj
@@ -836,8 +836,8 @@ static bool lora_shrink_eligible(const at::Tensor& x, const std::vector<at::Tens
             return false;
         }
         int64_t r = lora_a[s].size(2);
-        // z2 replicates z1 into a 64-element repeat (rank must divide 64)
-        // and z1's GM workspace rows must stay 32B-aligned (rank multiple
+        // expand replicates z into a 64-element repeat (rank must divide 64)
+        // and z's GM workspace rows must stay 32B-aligned (rank multiple
         // of 8); the reduce tree covers exactly 8/16/32/64. Narrow ranks
         // (< 8) and non-divisors (e.g. 24, 48) stay on the bgmv/gmm
         // fallback.
@@ -985,7 +985,7 @@ void add_lora_dense_shrink(at::Tensor y, at::Tensor x, std::vector<at::Tensor> l
         for (int64_t s = 0; s < n_slices; ++s) {
             wa[s] = lora_a[s].data_ptr();
         }
-        add_lora_z1_impl(dtype, stream, x.data_ptr(), wa.data(), idx.data_ptr(), y.data_ptr(),
+        lora_shrink_impl(dtype, stream, x.data_ptr(), wa.data(), idx.data_ptr(), y.data_ptr(),
                          batch, h1, r, static_cast<uint32_t>(n_slices), scale_f, CliAivNum());
         break;
     }
@@ -1079,7 +1079,7 @@ void add_lora_dense_expand(at::Tensor out, at::Tensor y, std::vector<at::Tensor>
             wb[s] = lora_b[s].data_ptr();
             h2[s] = static_cast<uint32_t>(output_slices[s]);
         }
-        add_lora_z2_impl(dtype, stream, y.data_ptr(), wb.data(), idx.data_ptr(), out.data_ptr(),
+        lora_expand_impl(dtype, stream, y.data_ptr(), wb.data(), idx.data_ptr(), out.data_ptr(),
                          batch, r, h2.data(), static_cast<uint32_t>(n_slices), y_width, add_i,
                          CliAivNum());
         break;
@@ -1149,7 +1149,7 @@ std::tuple<std::vector<at::Tensor>, bool> add_lora_moe_shrink(
         for (int64_t s = 0; s < n_slices; ++s) {
             wa[s] = lora_a[s].data_ptr();
         }
-        add_lora_z1_impl(dtype, stream, x.data_ptr(), wa.data(), idx.data_ptr(), buf.data_ptr(),
+        lora_shrink_impl(dtype, stream, x.data_ptr(), wa.data(), idx.data_ptr(), buf.data_ptr(),
                          batch, h1, r, static_cast<uint32_t>(n_slices), scale_f, CliAivNum());
         return {std::vector<at::Tensor>{buf}, false};
     }
@@ -1241,7 +1241,7 @@ void add_lora_moe_expand(at::Tensor y, std::vector<at::Tensor> buffers,
             wb[s] = lora_b[s].data_ptr();
             h2[s] = static_cast<uint32_t>(output_slices[s]);
         }
-        add_lora_z2_impl(dtype, stream, buffers[0].data_ptr(), wb.data(), idx.data_ptr(), y.data_ptr(),
+        lora_expand_impl(dtype, stream, buffers[0].data_ptr(), wb.data(), idx.data_ptr(), y.data_ptr(),
                          batch, r, h2.data(), static_cast<uint32_t>(n_slices), y_width, add_i,
                          CliAivNum());
         break;

@@ -194,7 +194,7 @@ def test_r8_native_matches_padded_r16():
 
 def test_r8_remainder_edges():
     """Slice widths that are not multiples of the R=8 W-tile quantum (1024
-    outputs): exercises z2's remainder tile and chunk/slice-boundary
+    outputs): exercises expand's remainder tile and chunk/slice-boundary
     straddling (the 1040-width slice leaves a 16-output tail intersection)."""
     wrapper = _make_wrapper()
     rows, e_out = 32, 8

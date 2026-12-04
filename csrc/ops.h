@@ -44,13 +44,13 @@ namespace vllm_ascend {
         bool dest_is_int32,
         bool topk_is_int32);
 
-  extern void add_lora_z1_impl(
+  extern void lora_shrink_impl(
         AscendType type,
         void *stream,
         void *x,
         void *const *wa,
         void *indices,
-        void *z1ws,
+        void *z_ws,
         uint32_t batch_size,
         uint32_t input_hidden_dim,
         uint32_t lora_rank,
@@ -58,10 +58,10 @@ namespace vllm_ascend {
         float scale,
         uint32_t aiv_num);
 
-  extern void add_lora_z2_impl(
+  extern void lora_expand_impl(
         AscendType type,
         void *stream,
-        void *z1_in,
+        void *z_in,
         void *const *wb,
         void *indices,
         void *y,

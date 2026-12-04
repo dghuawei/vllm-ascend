@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Extensive numeric tests for the fused add_lora kernel (z1 + z2).
+"""Extensive numeric tests for the fused add_lora kernel (shrink + expand).
 
-Kernel under test: csrc/kernels/add_lora_fused.cpp (add_lora_z1_impl /
-add_lora_z2_impl), reached through PunicaWrapperNPU.add_lora ->
+Kernel under test: csrc/kernels/add_lora_fused.cpp (lora_shrink_impl /
+lora_expand_impl), reached through PunicaWrapperNPU.add_lora ->
 add_shrink/add_expand -> torch.ops._C_ascend.add_lora_dense_shrink /
 add_lora_dense_expand, with lora_dispatch_kernel internally picking the
 in-tree fast kernel (small batch, fast kernel enabled, eligible shapes).
@@ -37,7 +37,7 @@ DEV = "npu:0"
 # mirrors TILE_H in add_lora_fused.cpp (H1 <= TILE_H takes the single-copy
 # A-load branch, H1 > TILE_H the per-row strided branch)
 TILE_H_REF = 4096
-# mirrors W_IN_TILE: z2's per-output-tile quantum is W_IN_TILE / R
+# mirrors W_IN_TILE: expand's per-output-tile quantum is W_IN_TILE / R
 W_IN_TILE_REF = 8192
 # fp32 reference vs bf16/fp16 kernel output; magnitude of the test tensors
 # matches the existing MoE fused tests (x*0.3, weights*0.05), which use 3e-2
@@ -114,7 +114,7 @@ def _make_case(
 
 def _reference(y0, x, a, b, mapping, h2s, scale, add_inputs, offset=0):
     """fp32 oracle; scale folded into z (after the A reduction, before B),
-    matching z1's stage-and-scale ordering. Returns the fp32 expectation
+    matching the shrink's stage-and-scale ordering. Returns the fp32 expectation
     including the -1-token semantics and the untouched padding columns."""
     ref = y0.float().clone()
     for t in range(x.shape[0]):
@@ -160,7 +160,7 @@ def _check(x, y0, a, b, mapping, h2s, *, scale=1.0, add_inputs=True, offset=0, y
     assert err < REF_TOL, f"{tag}: max_err={err}"
     if y_width_extra:
         # padding beyond the concatenated slices must be bit-untouched even
-        # in overwrite mode (z2 zeroes only the slice range)
+        # in overwrite mode (expand zeroes only the slice range)
         pad = sum(h2s) + offset
         assert torch.equal(y[:, pad:], y0[:, pad:]), f"{tag}: padding columns modified"
     return y
@@ -180,7 +180,7 @@ def test_h1_rank_sweep(h1, rank):
     _check(x, y0, a, b, mapping, (512, 256), tag=f"h1={h1} R={rank}")
 
 
-# h2 sizes around the z2 quantum outPerTile = W_IN_TILE_REF / R: full tiles,
+# h2 sizes around the expand quantum outPerTile = W_IN_TILE_REF / R: full tiles,
 # remainder tiles (len % outPerTile), sub-quantum slices (pure remainder ->
 # ComputeTile's custom repeat-count path) and unequal slices so chunks
 # straddle slice boundaries
@@ -294,7 +294,7 @@ def test_dtypes_and_scales(dtype, scale):
 # ---------------------------------------------- token-batching regressions ---
 
 
-# z1's Z1_TOK_SUB batching must not change any token's arithmetic: one
+# the shrink's SHRINK_TOK_SUB batching must not change any token's arithmetic: one
 # batched launch has to be BITWISE equal to per-token launches (the run path
 # only reuses the loaded A tile, it never reorders the per-token ops).
 @pytest.mark.parametrize("rank,h1,h2", [(8, 2048, 256), (16, 2048, 256), (64, 1024, 128)])
