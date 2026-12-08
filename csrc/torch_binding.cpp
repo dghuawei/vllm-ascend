@@ -15,6 +15,7 @@
  */
 
 #include <dlfcn.h>
+#include <numeric>
 #include <torch/extension.h>
 #include <torch/library.h>
 #include <torch/version.h>
@@ -523,6 +524,8 @@ AscendType get_dtype_from_torch(at::ScalarType scalarType)
     }
 }
 
+static at::Tensor match_rows(const at::Tensor &idx, int64_t rows);
+
 void bgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Tensor &y, double scale)
 {
     at::ScalarType scalar_type = x.scalar_type();
@@ -532,13 +535,13 @@ void bgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
                 "weight should be [num_loras, hidden_out, hidden_in] or [num_loras, 1, hidden_out, hidden_in]");
     TORCH_CHECK(y.dim() == 2, "y should be [batch_size, hidden_out]");
     TORCH_CHECK(indices.dim() == 1, "indices should be [batch_size]");
-    TORCH_CHECK(x.size(0) == y.size(0) && x.size(0) == indices.size(0),
-                "the first dimension of x, y, indices should be same");
+    TORCH_CHECK(x.size(0) == y.size(0), "the first dimension of x, y should be same");
     TORCH_CHECK(x.size(1) > y.size(1), "hidden in should be greater than hidden out");
+    at::Tensor idx = match_rows(indices, x.size(0)); // tolerate padded x (compile/aclgraph)
     void* x_ptr = x.data_ptr();
     void* weight_ptr = weight.data_ptr();
-    void* indices_ptr = indices.data_ptr();
-    int indices_size = indices.size(0);
+    void* indices_ptr = idx.data_ptr();
+    int indices_size = idx.size(0);
     void* y_ptr = y.data_ptr();
     int batch_size = x.size(0);
     int input_hidden_token = x.size(1);
@@ -573,18 +576,18 @@ at::Tensor bgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, a
                 "weight should be [num_loras, hidden_out, hidden_in] or [num_loras, 1, hidden_out, hidden_in]");
     TORCH_CHECK(y.dim() == 2, "y should be [batch_size, hidden_out]");
     TORCH_CHECK(indices.dim() == 1, "indices should be [batch_size]");
-    TORCH_CHECK(x.size(0) == y.size(0) && x.size(0) == indices.size(0),
-                "the first dimension of x, y, indices should be same");
+    TORCH_CHECK(x.size(0) == y.size(0), "the first dimension of x and y should be same");
     TORCH_CHECK(x.size(1) <= slice_size, "hidden in should be smaller than hidden out");
     TORCH_CHECK(slice_offset >= 0, "slice offset should be no smaller than 0");
     TORCH_CHECK((slice_size + slice_offset) <= y.size(1),
                 "slice_size + slice_offset should be smaller than the second dimension of y")
 
+    at::Tensor idx = match_rows(indices, x.size(0));   // tolerate padded x
     at::Tensor y_out = y;
     void* x_ptr = x.data_ptr();
     void* weight_ptr = weight.data_ptr();
-    void* indices_ptr = indices.data_ptr();
-    int indices_size = indices.size(0);
+    void* indices_ptr = idx.data_ptr();
+    int indices_size = idx.size(0);
     void* y_ptr = y.data_ptr();
     void* y_out_ptr = y_out.data_ptr();
     int batch_size = x.size(0);
@@ -696,6 +699,794 @@ at::Tensor sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indic
     return y_out;
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// Fused LoRA apply: one opaque op per add_shrink/add_expand that branches on token_num. 
+// prefill (token_num > threshold) -> gmm (aclnnGroupedMatmulV4); decode -> bgmv
+// ---------------------------------------------------------------------------
+
+static at::Tensor lora_grouped_matmul(const at::Tensor &x, const at::Tensor &weight,
+                                      const at::Tensor &group_list,
+                                      int64_t group_list_type = 1,
+                                      const c10::optional<at::Tensor> &out_opt = c10::nullopt)
+{
+    TORCH_CHECK(group_list_type == 1,
+                "lora_grouped_matmul: only group_list_type=1 (per-expert counts) is "
+                "implemented, got ", group_list_type);
+    int64_t T = x.size(0);
+    int64_t N = weight.size(weight.dim() - 1);
+    const bool use_out = out_opt.has_value() && out_opt.value().scalar_type() == x.scalar_type()
+                         && out_opt.value().size(0) == T && out_opt.value().size(1) == N;
+    at::Tensor out = use_out ? out_opt.value() : at::empty({T, N}, x.options());
+    std::vector<at::Tensor> xv{x}, wv{weight}, ov{out};
+    at::TensorList xs(xv), ws(wv), result(ov);
+    at::TensorList none, act_out, dyn;
+    int64_t split_item = 2, group_type = 0, act_type = 0;
+    EXEC_NPU_CMD(aclnnGroupedMatmulV4, xs, ws, none, none, none, none,
+                 none, none, group_list, none,
+                 none, none, split_item, group_type,
+                 group_list_type, act_type, result, act_out, dyn);
+    return out;
+}
+
+static at::Tensor gather_weights_for_gmm(const at::Tensor &w_in, const at::Tensor &lora_indices)
+{
+    at::Tensor w = (w_in.dim() == 4) ? w_in.squeeze(1) : w_in;
+    at::Tensor safe = lora_indices.clamp_min(0);
+    at::Tensor g = w.index_select(0, safe);
+    g.masked_fill_(lora_indices.lt(0).unsqueeze(1).unsqueeze(2), 0);
+    return g.transpose(1, 2);
+}
+
+static at::Tensor match_rows(const at::Tensor &idx, int64_t rows)
+{
+    if (idx.size(0) == rows) return idx;
+    if (idx.size(0) < rows) return at::constant_pad_nd(idx, {0, rows - idx.size(0)}, -1);
+    return idx.slice(0, 0, rows);
+}
+static at::Tensor moe_bgmv_weight(const at::Tensor &w_in)
+{
+    auto s = w_in.sizes();
+    return w_in.reshape({s[0] * s[1], s[2], s[3]});
+}
+
+static at::Tensor moe_gmm_shrink_weight(const std::vector<at::Tensor> &lora_a)
+{
+    const int64_t E = lora_a[0].size(1), K = lora_a[0].size(3);
+    const int64_t stacked =
+        static_cast<int64_t>(lora_a.size()) * lora_a[0].size(0) * lora_a[0].size(2);
+    std::vector<at::Tensor> views;
+    views.reserve(lora_a.size());
+    for (const at::Tensor &a : lora_a) {
+        views.push_back(a.permute({1, 3, 0, 2}));
+    }
+    return at::cat(views, 2).reshape({E, K, stacked});
+}
+
+static at::Tensor moe_gmm_expand_weight(const at::Tensor &b)
+{
+    const int64_t L = b.size(0), E = b.size(1), N = b.size(2), R = b.size(3);
+    return b.permute({1, 0, 3, 2}).reshape({E, L * R, N});
+}
+
+static at::Tensor moe_row_slot(const at::Tensor &combined, int64_t num_experts)
+{
+    return at::where(combined.ge(0), combined.floor_divide(num_experts),
+                     at::full_like(combined, -1));
+}
+
+static void moe_shrink_gmm(std::vector<at::Tensor> &y, const at::Tensor &x,
+                           const std::vector<at::Tensor> &lora_a, const at::Tensor &combined,
+                           const at::Tensor &group_list, int64_t group_list_type, double scale)
+{
+    const int64_t S = static_cast<int64_t>(lora_a.size());
+    const int64_t L = lora_a[0].size(0), E = lora_a[0].size(1), R = lora_a[0].size(2);
+    at::Tensor gw = moe_gmm_shrink_weight(lora_a);
+    at::Tensor x_in = (x.scalar_type() == gw.scalar_type()) ? x : x.to(gw.scalar_type());
+    at::Tensor res = lora_grouped_matmul(x_in, gw, group_list, group_list_type);
+    if (scale != 1.0) {
+        res.mul_(scale);
+    }
+    const int64_t T = res.size(0);
+    at::Tensor slot = moe_row_slot(match_rows(combined, T), E);
+    at::Tensor keep = slot.unsqueeze(1).eq(at::arange(L, slot.options()).unsqueeze(0));
+    res.view({T, S, L, R}).masked_fill_(keep.logical_not().view({T, 1, L, 1}), 0);
+    for (int64_t s = 0; s < S; ++s) {
+        y[s].copy_(res.slice(1, s * L * R, (s + 1) * L * R).to(y[s].scalar_type()));
+    }
+}
+
+static void moe_shrink_bgmv(at::Tensor &buf, at::Tensor &x,
+                            const std::vector<at::Tensor> &lora_a, const at::Tensor &combined,
+                            double scale)
+{
+    const size_t S = lora_a.size();
+    at::Tensor idx = match_rows(combined, x.size(0));
+    buf.zero_();
+    for (size_t s = 0; s < S; ++s) {
+        at::Tensor aw = moe_bgmv_weight(lora_a[s]);
+        at::Tensor yb = buf.select(0, static_cast<int64_t>(s));
+        bgmv_shrink(x, aw, idx, yb, scale);
+    }
+}
+
+static at::Tensor moe_gmm_slice(const at::Tensor &buf, const at::Tensor &lb,
+                                const at::Tensor &group_list, int64_t group_list_type,
+                                const c10::optional<at::Tensor> &out_opt = c10::nullopt)
+{
+    at::Tensor gw = moe_gmm_expand_weight(lb);
+    at::Tensor xi = (buf.scalar_type() == gw.scalar_type()) ? buf : buf.to(gw.scalar_type());
+    return lora_grouped_matmul(xi, gw, group_list, group_list_type, out_opt);
+}
+
+static void moe_expand_gmm(at::Tensor &y, const std::vector<at::Tensor> &buffers,
+                           const std::vector<at::Tensor> &lora_b, const at::Tensor &group_list,
+                           int64_t group_list_type, const std::vector<int64_t> &output_slices,
+                           int64_t offset_start, bool add_inputs)
+{
+    int64_t offset = offset_start;
+    for (size_t s = 0; s < lora_b.size(); ++s) {
+        int64_t size = output_slices[s];
+        at::Tensor res = moe_gmm_slice(buffers[s], lora_b[s], group_list, group_list_type);
+        at::Tensor target = y.slice(1, offset, offset + size);
+        if (add_inputs) {
+            target.add_(res.to(target.scalar_type()));
+        } else {
+            target.copy_(res.to(target.scalar_type()));
+        }
+        offset += size;
+    }
+}
+
+static void moe_expand_bgmv(at::Tensor &y, const at::Tensor &buf,
+                            const std::vector<at::Tensor> &lora_b, const at::Tensor &combined,
+                            const std::vector<int64_t> &output_slices, int64_t offset_start,
+                            bool add_inputs)
+{
+    const size_t S = lora_b.size();
+    at::Tensor idx = match_rows(combined, buf.size(1));
+    int64_t offset = offset_start;
+    for (size_t s = 0; s < S; ++s) {
+        int64_t size = output_slices[s];
+        at::Tensor bw = moe_bgmv_weight(lora_b[s]);
+        at::Tensor xs = buf.select(0, static_cast<int64_t>(s));
+        if (!add_inputs) {
+            y.slice(1, offset, offset + size).zero_();
+        }
+        bgmv_expand(xs, bw, idx, y, offset, size);
+        offset += size;
+    }
+}
+
+static uint32_t CliAivNum()
+{
+    static uint32_t aiv = [] {
+        int device_id = 0;
+        int64_t cnt = 0;
+        TORCH_CHECK(aclGetDeviceCapability(device_id, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &cnt)
+                    == ACL_SUCCESS);
+        return cnt > 0 ? static_cast<uint32_t>(cnt) : 1u;
+    }();
+    return aiv;
+}
+
+enum class LoraOpKind : int8_t { kShrink, kExpand };
+enum class LoraKernel : int8_t { kGmm, kFast, kBgmv, kMatmul };
+
+struct LoraDispatchMetadata {
+    LoraOpKind kind;
+    bool is_moe;
+    int64_t num_tokens;
+    int64_t rank;          // -1 if not meaningful for this call
+    int64_t slice_count;
+    int64_t op_width = 0;  // region width visible to this op
+    bool shapes_eligible;
+    bool prefers_gmm;
+    bool use_matmul = false;
+};
+
+constexpr int64_t kLoraGmmWorkThreshold = 128 * 1024 * 1024;
+static int64_t g_lora_gmm_work_threshold = kLoraGmmWorkThreshold;
+static bool g_lora_fast_kernel_enabled = true;
+
+// Fused (in-tree shrink/expand) kernel comfort window. The bgmv-side caps are
+// reserved for the decode-side rule and currently unused.
+constexpr int64_t kFastKernelBgmvMaxTokens = 256;        // bgmv-side: fused below, bgmv above
+constexpr int64_t kFastKernelBgmvMaxMergedTokens = 1024; // bgmv-side, merged layers like gate_up_proj
+
+static bool lora_prefers_gmm(int64_t num_tokens, int64_t width, int64_t rank)
+{
+    const int64_t r = rank > 0 ? rank : 1;
+    return num_tokens * width * r > g_lora_gmm_work_threshold;
+}
+
+static LoraKernel lora_dispatch_kernel(const LoraDispatchMetadata &meta)
+{
+    if (!meta.is_moe && meta.use_matmul) {
+        return LoraKernel::kMatmul;
+    }
+    if (meta.prefers_gmm) {
+        return LoraKernel::kGmm;
+    }
+    if (g_lora_fast_kernel_enabled && meta.shapes_eligible) {
+        return LoraKernel::kFast;
+    }
+    return LoraKernel::kBgmv;
+}
+
+constexpr int64_t kLoraMatmulWorkThreshold = 1LL << 25;
+
+static bool lora_prefers_matmul(const LoraDispatchMetadata& meta, int64_t slots)
+{
+    return slots == 1 && meta.num_tokens * meta.op_width * meta.rank >= kLoraMatmulWorkThreshold;
+}
+
+static at::Tensor slot_zero_matrix(const at::Tensor& weight)
+{
+    return weight.select(0, 0).select(0, 0).transpose(0, 1);
+}
+
+void set_lora_gmm_work_threshold(int64_t threshold)
+{
+    g_lora_gmm_work_threshold = threshold;
+}
+
+void set_lora_fast_kernel_enabled(bool enabled)
+{
+    g_lora_fast_kernel_enabled = enabled;
+}
+
+static bool lora_shrink_eligible(const at::Tensor& x, const std::vector<at::Tensor>& lora_a,
+                                 bool is_moe, const char** reason)
+{
+    auto fp16_or_bf16 = [](const at::Tensor& t) {
+        return t.scalar_type() == at::kHalf || t.scalar_type() == at::kBFloat16;
+    };
+    *reason = nullptr;
+    if (!fp16_or_bf16(x)) {
+        *reason = "x dtype is not fp16/bf16";
+        return false;
+    }
+    if (lora_a.size() > 4) {
+        *reason = "more than 4 lora slices (kernel supports qkv/gate_up/o_proj/qkvz)";
+        return false;
+    }
+    if (x.size(1) % 16 != 0) {
+        *reason = "x width is not a multiple of 16";
+        return false;
+    }
+    for (size_t s = 0; s < lora_a.size(); ++s) {
+        if (lora_a[s].scalar_type() != x.scalar_type()) {
+            *reason = "lora_a dtype differs from x";
+            return false;
+        }
+        if (!is_moe && lora_a[s].size(1) != 1) {
+            *reason = "weight layer dim (L) is not 1";
+            return false;
+        }
+        int64_t r = lora_a[s].size(2);
+        // expand replicates z into a 64-element repeat (rank must divide 64)
+        // and z's GM workspace rows must stay 32B-aligned (rank multiple
+        // of 8); the reduce tree covers exactly 8/16/32/64. Narrow ranks
+        // (< 8) and non-divisors (e.g. 24, 48) stay on the bgmv/gmm
+        // fallback.
+        if (r != 8 && r != 16 && r != 32 && r != 64) {
+            *reason = "lora rank must be one of 8/16/32/64 "
+                      "(fused kernel reduce-tree shapes)";
+            return false;
+        }
+        if (s > 0 && r != lora_a[0].size(2)) {
+            *reason = "all slices must share the same rank "
+                      "(fused kernel reuses lora_a[0]'s rank)";
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool lora_expand_eligible(const at::Tensor& out, int64_t rank,
+                                 const std::vector<at::Tensor>& lora_b,
+                                 const std::vector<int64_t>& output_slices,
+                                 int64_t offset_start, const char** reason)
+{
+    auto fp16_or_bf16 = [](const at::Tensor& t) {
+        return t.scalar_type() == at::kHalf || t.scalar_type() == at::kBFloat16;
+    };
+    *reason = nullptr;
+    if (!fp16_or_bf16(out)) {
+        *reason = "out dtype is not fp16/bf16";
+        return false;
+    }
+    if (lora_b.size() > 4) {
+        *reason = "more than 4 lora slices (kernel supports qkv/gate_up/o_proj/qkvz)";
+        return false;
+    }
+    if (out.size(1) % 16 != 0 || offset_start % 16 != 0) {
+        *reason = "out width/offset is not a multiple of 16";
+        return false;
+    }
+    if (offset_start != 0) {
+        *reason = "non-zero offset_start is unsupported by the fused kernel";
+        return false;
+    }
+    if (rank != 8 && rank != 16 && rank != 32 && rank != 64) {
+        *reason = "lora rank must be one of 8/16/32/64 "
+                  "(fused kernel reduce-tree shapes)";
+        return false;
+    }
+    for (size_t s = 0; s < lora_b.size(); ++s) {
+        if (lora_b[s].scalar_type() != out.scalar_type()) {
+            *reason = "lora_b dtype differs from out";
+            return false;
+        }
+        if (output_slices[s] % 16 != 0) {
+            *reason = "output slice is not a multiple of 16";
+            return false;
+        }
+    }
+    return true;
+}
+
+void add_lora_dense_shrink(at::Tensor y, at::Tensor x, std::vector<at::Tensor> lora_a,
+                          at::Tensor lora_indices, at::Tensor seq_len,
+                          at::Tensor token_lora_indices, double scale,
+                          at::Tensor no_lora, int64_t group_list_type = 1)
+{
+    if (no_lora.item<bool>() || x.size(0) == 0) {
+        return;
+    }
+    const int64_t n_slices = static_cast<int64_t>(lora_a.size());
+    TORCH_CHECK(y.dim() == 3 && y.size(0) == n_slices,
+                "add_lora_dense_shrink: y must be [n_slices, T, rank], got ", y.sizes(),
+                " for ", n_slices, " slices");
+
+    LoraDispatchMetadata meta;
+    meta.kind = LoraOpKind::kShrink;
+    meta.is_moe = false;
+    meta.num_tokens = x.size(0);
+    meta.rank = n_slices ? lora_a[0].size(2) : 0;
+    meta.slice_count = n_slices;
+    meta.op_width = x.size(1);
+    const char* reason = nullptr;
+    meta.shapes_eligible = lora_shrink_eligible(x, lora_a, /*is_moe=*/false, &reason);
+    meta.prefers_gmm = lora_prefers_gmm(meta.num_tokens, meta.op_width, meta.rank);
+    meta.use_matmul = n_slices > 0 && lora_prefers_matmul(meta, lora_a[0].size(0));
+
+    switch (lora_dispatch_kernel(meta)) {
+    case LoraKernel::kMatmul: {
+        auto rows = match_rows(token_lora_indices, meta.num_tokens);
+        auto inactive = rows.ne(0).unsqueeze(1);
+        for (int64_t s = 0; s < n_slices; ++s) {
+            auto result = at::mm(x.to(lora_a[s].scalar_type()), slot_zero_matrix(lora_a[s])).to(y.scalar_type());
+            if (scale != 1.0) {
+                result.mul_(scale);
+            }
+            y.select(0, s).copy_(result.masked_fill_(inactive, 0));
+        }
+        break;
+    }
+    case LoraKernel::kGmm: {
+       y.zero_();
+        std::vector<at::Tensor> gws;
+        gws.reserve(n_slices);
+        for (int64_t s = 0; s < n_slices; ++s) {
+            gws.push_back(gather_weights_for_gmm(lora_a[s], lora_indices));
+        }
+        for (int64_t s = 0; s < n_slices; ++s) {
+            TORCH_CHECK(gws[s].size(2) == gws[0].size(2) && y.size(2) == gws[0].size(2),
+                        "add_lora_dense_shrink: all slices must share the same rank");
+        }
+        if (n_slices <= 1) {
+            for (int64_t s = 0; s < n_slices; ++s) {
+                at::Tensor gw = gws[s].contiguous();
+                at::Tensor x_in = (x.scalar_type() == gw.scalar_type()) ? x : x.to(gw.scalar_type());
+                at::Tensor res = lora_grouped_matmul(x_in, gw, seq_len, group_list_type);  // [T, rank]
+                if (scale != 1.0) {
+                    res = res.mul(scale);
+                }
+                at::Tensor ys = y.select(0, s);
+                ys.add_(res.to(ys.scalar_type()));
+            }
+        } else {
+            at::Tensor gw = at::cat(gws, 2);
+            at::Tensor x_in = (x.scalar_type() == gw.scalar_type()) ? x : x.to(gw.scalar_type());
+            at::Tensor res = lora_grouped_matmul(x_in, gw, seq_len, group_list_type);  // [T, n_slices*rank]
+            if (scale != 1.0) {
+                res = res.mul(scale);
+            }
+            const int64_t rank = gws[0].size(2);
+            for (int64_t s = 0; s < n_slices; ++s) {
+                at::Tensor ys = y.select(0, s);
+                ys.add_(res.slice(1, s * rank, (s + 1) * rank).to(ys.scalar_type()));
+            }
+        }
+        break;
+    }
+    case LoraKernel::kFast: {
+        at::Tensor idx = match_rows(token_lora_indices, x.size(0));
+        auto dtype = get_dtype_from_torch(x.scalar_type());
+        uint32_t batch = static_cast<uint32_t>(x.size(0));
+        uint32_t h1 = static_cast<uint32_t>(x.size(1));
+        uint32_t r = static_cast<uint32_t>(meta.rank);
+        float scale_f = static_cast<float>(scale);
+        aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+        std::array<void *, 4> wa{};
+        for (int64_t s = 0; s < n_slices; ++s) {
+            wa[s] = lora_a[s].data_ptr();
+        }
+        lora_shrink_impl(dtype, stream, x.data_ptr(), wa.data(), idx.data_ptr(), y.data_ptr(),
+                         batch, h1, r, static_cast<uint32_t>(n_slices), scale_f, CliAivNum());
+        break;
+    }
+    case LoraKernel::kBgmv: {
+        y.zero_();
+        at::Tensor idx = match_rows(token_lora_indices, x.size(0));
+        for (int64_t s = 0; s < n_slices; ++s) {
+            at::Tensor ys = y.select(0, s);
+            bgmv_shrink(x, lora_a[s], idx, ys, scale);
+        }
+        break;
+    }
+    }
+}
+
+void add_lora_dense_expand(at::Tensor out, at::Tensor y, std::vector<at::Tensor> lora_b,
+                           at::Tensor lora_indices, at::Tensor seq_len,
+                           at::Tensor token_lora_indices, std::vector<int64_t> output_slices,
+                           int64_t offset_start, bool add_inputs,
+                           at::Tensor no_lora, int64_t group_list_type = 1)
+{
+    if (no_lora.item<bool>()) {
+        return;
+    }
+    const int64_t n_slices = static_cast<int64_t>(lora_b.size());
+    TORCH_CHECK(y.dim() == 3 && y.size(0) == n_slices,
+                "add_lora_dense_expand: y must be [n_slices, T, rank], got ", y.sizes(),
+                " for ", n_slices, " slices");
+    const int64_t rank = y.size(2);
+
+    LoraDispatchMetadata meta;
+    meta.kind = LoraOpKind::kExpand;
+    meta.is_moe = false;
+    meta.num_tokens = y.size(1);
+    meta.rank = rank;
+    meta.slice_count = n_slices;
+    meta.op_width = std::accumulate(output_slices.begin(), output_slices.end(), int64_t{0});
+    const char* reason = nullptr;
+    meta.shapes_eligible = lora_expand_eligible(out, rank, lora_b, output_slices, offset_start, &reason);
+    meta.prefers_gmm = lora_prefers_gmm(meta.num_tokens, meta.op_width, meta.rank);
+    meta.use_matmul = n_slices > 0 && lora_prefers_matmul(meta, lora_b[0].size(0));
+
+    int64_t offset = offset_start;
+    switch (lora_dispatch_kernel(meta)) {
+    case LoraKernel::kMatmul: {
+        auto rows = match_rows(token_lora_indices, meta.num_tokens);
+        auto inactive = rows.ne(0).unsqueeze(1);
+        for (int64_t s = 0; s < n_slices; ++s) {
+            const int64_t size = output_slices[s];
+            auto source = y.select(0, s).to(lora_b[s].scalar_type());
+            auto result = at::mm(source, slot_zero_matrix(lora_b[s])).to(out.scalar_type());
+            result.masked_fill_(inactive, 0);
+            auto target = out.slice(1, offset, offset + size);
+            if (add_inputs) {
+                target.add_(result);
+            } else {
+                target.copy_(result);
+            }
+            offset += size;
+        }
+        break;
+    }
+    case LoraKernel::kGmm: {
+        for (int64_t s = 0; s < n_slices; ++s) {
+            int64_t size = output_slices[s];
+            at::Tensor gw = gather_weights_for_gmm(lora_b[s], lora_indices).contiguous();
+            at::Tensor ys = y.select(0, s);
+            at::Tensor xi = (ys.scalar_type() == gw.scalar_type()) ? ys : ys.to(gw.scalar_type());
+            at::Tensor res = lora_grouped_matmul(xi, gw, seq_len, group_list_type);  // [T, out]
+            at::Tensor target = out.slice(1, offset, offset + size);
+            if (add_inputs) {
+                target.add_(res.to(target.scalar_type()));
+            } else {
+                target.copy_(res.to(target.scalar_type()));
+            }
+            offset += size;
+        }
+        break;
+    }
+    case LoraKernel::kFast: {
+        auto dtype = get_dtype_from_torch(out.scalar_type());
+        uint32_t batch = static_cast<uint32_t>(meta.num_tokens);
+        uint32_t r = static_cast<uint32_t>(rank);
+        uint32_t y_width = static_cast<uint32_t>(out.size(1));
+        uint32_t add_i = add_inputs ? 1 : 0;
+        aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+        at::Tensor idx = match_rows(token_lora_indices, batch);
+        std::array<void *, 4> wb{};
+        std::array<uint32_t, 4> h2{};
+        for (int64_t s = 0; s < n_slices; ++s) {
+            wb[s] = lora_b[s].data_ptr();
+            h2[s] = static_cast<uint32_t>(output_slices[s]);
+        }
+        lora_expand_impl(dtype, stream, y.data_ptr(), wb.data(), idx.data_ptr(), out.data_ptr(),
+                         batch, r, h2.data(), static_cast<uint32_t>(n_slices), y_width, add_i,
+                         CliAivNum());
+        break;
+    }
+    case LoraKernel::kBgmv: {
+        at::Tensor idx = match_rows(token_lora_indices, y.size(1));
+        for (int64_t s = 0; s < n_slices; ++s) {
+            int64_t size = output_slices[s];
+            at::Tensor ys = y.select(0, s);
+            if (!add_inputs) {
+                out.slice(1, offset, offset + size).zero_();
+            }
+            bgmv_expand(ys, lora_b[s], idx, out, offset, size);
+            offset += size;
+        }
+        break;
+    }
+    }
+}
+
+std::tuple<std::vector<at::Tensor>, bool> add_lora_moe_shrink(
+    at::Tensor x, std::vector<at::Tensor> lora_a, at::Tensor combined_idx, at::Tensor group_list,
+    double scale, at::Tensor no_lora, bool fully_sharded, int64_t group_list_type = 1)
+{
+    if (no_lora.item<bool>() || x.size(0) == 0) {
+        return {std::vector<at::Tensor>{}, false};
+    }
+    const int64_t n_slices = static_cast<int64_t>(lora_a.size());
+    TORCH_CHECK(n_slices > 0, "add_lora_moe_shrink: lora_a must not be empty");
+    const int64_t rank = lora_a[0].size(2);
+
+    LoraDispatchMetadata meta;
+    meta.kind = LoraOpKind::kShrink;
+    meta.is_moe = true;
+    meta.num_tokens = x.size(0);
+    meta.rank = rank;
+    meta.slice_count = n_slices;
+    meta.op_width = x.size(1);
+    const char* reason = nullptr;
+    meta.shapes_eligible = lora_shrink_eligible(x, lora_a, true, &reason);
+    meta.prefers_gmm = lora_prefers_gmm(meta.num_tokens, meta.op_width, meta.rank);
+
+    switch (lora_dispatch_kernel(meta)) {
+    case LoraKernel::kMatmul:
+        TORCH_INTERNAL_ASSERT(false, "dense matmul selected for MoE LoRA shrink");
+    case LoraKernel::kGmm: {
+        const int64_t L = lora_a[0].size(0);
+        const at::ScalarType buf_dtype = fully_sharded ? at::kFloat : lora_a[0].scalar_type();
+        std::vector<at::Tensor> buffers;
+        buffers.reserve(n_slices);
+        for (int64_t s = 0; s < n_slices; ++s) {
+            buffers.push_back(at::empty({x.size(0), L * rank}, x.options().dtype(buf_dtype)));
+        }
+        moe_shrink_gmm(buffers, x, lora_a, combined_idx, group_list, group_list_type, scale);
+        return {buffers, true};
+    }
+    case LoraKernel::kFast: {
+        at::Tensor buf = at::empty({n_slices, x.size(0), rank}, x.options().dtype(at::kFloat));
+        at::Tensor idx = match_rows(combined_idx, x.size(0));
+        auto dtype = get_dtype_from_torch(x.scalar_type());
+        uint32_t batch = static_cast<uint32_t>(x.size(0));
+        uint32_t h1 = static_cast<uint32_t>(x.size(1));
+        uint32_t r = static_cast<uint32_t>(rank);
+        float scale_f = static_cast<float>(scale);
+        aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+        std::array<void *, 4> wa{};
+        for (int64_t s = 0; s < n_slices; ++s) {
+            wa[s] = lora_a[s].data_ptr();
+        }
+        lora_shrink_impl(dtype, stream, x.data_ptr(), wa.data(), idx.data_ptr(), buf.data_ptr(),
+                         batch, h1, r, static_cast<uint32_t>(n_slices), scale_f, CliAivNum());
+        return {std::vector<at::Tensor>{buf}, false};
+    }
+    case LoraKernel::kBgmv: {
+        at::Tensor buf = at::empty({n_slices, x.size(0), rank}, x.options().dtype(at::kFloat));
+        moe_shrink_bgmv(buf, x, lora_a, combined_idx, scale);
+        return {std::vector<at::Tensor>{buf}, false};
+    }
+    }
+    TORCH_CHECK(false, "add_lora_moe_shrink: unreachable");
+}
+
+void add_lora_moe_expand(at::Tensor y, std::vector<at::Tensor> buffers,
+                         std::vector<at::Tensor> lora_b, at::Tensor combined_idx,
+                         at::Tensor group_list, std::vector<int64_t> output_slices,
+                         int64_t offset_start, bool add_inputs, bool used_gmm, at::Tensor no_lora,
+                         int64_t group_list_type = 1)
+{
+    if (no_lora.item<bool>()) {
+        return;
+    }
+    const int64_t n_slices = static_cast<int64_t>(lora_b.size());
+    TORCH_CHECK(n_slices > 0, "add_lora_moe_expand: lora_b must not be empty");
+
+    int64_t num_tokens;
+    int64_t rank = -1;
+    if (used_gmm) {
+        TORCH_CHECK(buffers.size() == static_cast<size_t>(n_slices),
+                    "add_lora_moe_expand: gmm layout expects one buffer per slice");
+        num_tokens = buffers[0].size(0);
+    } else {
+        TORCH_CHECK(buffers.size() == 1,
+                    "add_lora_moe_expand: bgmv/fast layout expects exactly one stacked buffer");
+        num_tokens = buffers[0].size(1);
+        rank = buffers[0].size(2);
+    }
+
+    LoraDispatchMetadata meta;
+    meta.kind = LoraOpKind::kExpand;
+    meta.is_moe = true;
+    meta.num_tokens = num_tokens;
+    meta.rank = rank;
+    meta.slice_count = n_slices;
+    const char* reason = nullptr;
+    meta.shapes_eligible = !used_gmm &&
+        lora_expand_eligible(y, rank, lora_b, output_slices, offset_start, &reason);
+    meta.prefers_gmm = used_gmm; // follow the shrink's regime decision
+
+    switch (lora_dispatch_kernel(meta)) {
+    case LoraKernel::kMatmul:
+        TORCH_INTERNAL_ASSERT(false, "dense matmul selected for MoE LoRA expand");
+    case LoraKernel::kGmm: {
+        const bool covers_y = offset_start == 0 &&
+            std::accumulate(output_slices.begin(), output_slices.end(), int64_t{0}) == y.size(1);
+        if (covers_y) {
+            at::Tensor delta = at::empty_like(y);
+            int64_t offset = 0;
+            for (int64_t s = 0; s < n_slices; ++s) {
+                int64_t size = output_slices[s];
+                at::Tensor view = delta.slice(1, offset, offset + size);
+                at::Tensor res = moe_gmm_slice(buffers[s], lora_b[s], group_list, group_list_type, view);
+                if (!res.is_same(view)) {
+                    view.copy_(res.to(view.scalar_type()));
+                }
+                offset += size;
+            }
+            if (add_inputs) {
+                y.add_(delta);
+            } else {
+                y.copy_(delta);
+            }
+        } else {
+            moe_expand_gmm(y, buffers, lora_b, group_list, group_list_type, output_slices,
+                          offset_start, add_inputs);
+        }
+        break;
+    }
+    case LoraKernel::kFast: {
+        auto dtype = get_dtype_from_torch(y.scalar_type());
+        uint32_t batch = static_cast<uint32_t>(num_tokens);
+        uint32_t r = static_cast<uint32_t>(rank);
+        uint32_t y_width = static_cast<uint32_t>(y.size(1));
+        uint32_t add_i = add_inputs ? 1 : 0;
+        aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+        at::Tensor idx = match_rows(combined_idx, batch);
+        std::array<void *, 4> wb{};
+        std::array<uint32_t, 4> h2{};
+        for (int64_t s = 0; s < n_slices; ++s) {
+            wb[s] = lora_b[s].data_ptr();
+            h2[s] = static_cast<uint32_t>(output_slices[s]);
+        }
+        lora_expand_impl(dtype, stream, buffers[0].data_ptr(), wb.data(), idx.data_ptr(), y.data_ptr(),
+                         batch, r, h2.data(), static_cast<uint32_t>(n_slices), y_width, add_i,
+                         CliAivNum());
+        break;
+    }
+    case LoraKernel::kBgmv: {
+        moe_expand_bgmv(y, buffers[0], lora_b, combined_idx, output_slices, offset_start, add_inputs);
+        break;
+    }
+    }
+}
+
+// Combined LoRA gather index for the AllGather MoE backend: dest is cast to
+// fp32 and argsorted by aten, then the in-tree kernel
+// (csrc/kernels/combined_lora_idx_allgather.cpp) folds the per-pair slot/expert/adapter
+// lookup into one gather pass. Output is a [num_pairs] int64 tensor, -1 where
+// a row has no active (lora, expert) pair.
+// Bit-identical to _build_combined_lora_idx_allgather_torch. The kernel only
+// consumes aten-produced tensors: an aten op reading the output of a
+// raw-launched kernel is not stream-ordered, so keys/argsort stay aten.
+at::Tensor build_combined_lora_idx_allgather(at::Tensor dest, at::Tensor topk_ids,
+                                   at::Tensor lora_indices, at::Tensor adapter_enabled,
+                                   int64_t first_expert_idx, int64_t num_experts, int64_t top_k)
+{
+    TORCH_CHECK(dest.scalar_type() == at::kInt || dest.scalar_type() == at::kLong,
+                "dest must be int32/int64");
+    TORCH_CHECK(topk_ids.scalar_type() == at::kInt || topk_ids.scalar_type() == at::kLong,
+                "topk_ids must be int32/int64");
+    TORCH_CHECK(lora_indices.scalar_type() == at::kLong, "lora_indices must be int64");
+    TORCH_CHECK(lora_indices.dim() == 1 && adapter_enabled.dim() == 1,
+                "lora_indices/adapter_enabled must be 1D");
+    TORCH_CHECK(top_k > 0 && num_experts > 0, "top_k/num_experts must be positive");
+    const int64_t n = dest.numel();
+    TORCH_CHECK(topk_ids.numel() == n, "dest and topk_ids must have equal numel");
+    TORCH_CHECK(n % top_k == 0, "dest numel must be a multiple of top_k");
+    if (n == 0) {
+        return at::empty({0}, dest.options().dtype(at::kLong));
+    }
+    at::Tensor destc = dest.reshape(-1);
+    at::Tensor topkc = topk_ids.reshape(-1);
+    TORCH_CHECK(destc.is_contiguous() && topkc.is_contiguous(),
+                "dest/topk_ids must be contiguous");
+    at::Tensor lorac = lora_indices.contiguous();
+    at::Tensor aec = adapter_enabled.to(at::kInt).contiguous();
+
+    // keys: dest cast to fp32 with inactive pairs (-1) pushed beyond the
+    // active range, so each active pair lands at row dest[p] and only
+    // inactive pairs share the trailing n tie (their order is irrelevant:
+    // every inactive pair yields -1 in the kernel, since enabled requires
+    // dest >= 0). fp32 keeps the NPU sort on the vector cores (int64 sorts
+    // fall back to AiCPU).
+    at::Tensor keys = destc.to(at::kFloat);
+    keys.masked_fill_(keys.lt(0), static_cast<float>(n));
+    at::Tensor inv = at::argsort(keys);
+
+    const uint32_t num_pairs = static_cast<uint32_t>(n);
+    const uint32_t num_valid = static_cast<uint32_t>(
+        std::min<int64_t>(n / top_k, lorac.numel()));
+    at::Tensor out = at::empty({n}, dest.options().dtype(at::kLong));
+    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+    vllm_ascend::combined_lora_idx_allgather_finalize_impl(
+        stream, destc.data_ptr(), topkc.data_ptr(), lorac.data_ptr(), aec.data_ptr(),
+        inv.data_ptr(), out.data_ptr(), num_pairs, static_cast<uint32_t>(top_k), num_valid,
+        first_expert_idx, static_cast<uint32_t>(num_experts), CliAivNum(),
+        destc.scalar_type() == at::kInt, topkc.scalar_type() == at::kInt);
+    return out;
+}
+
+static constexpr int64_t kSwigluQuantMaxWidth = 4096;
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> lora_add_swiglu_quant_fused(
+    const at::Tensor &gate_up, const c10::optional<at::Tensor> &delta, double swiglu_limit = 0.0)
+{
+    TORCH_CHECK(gate_up.dim() == 2, "lora_add_swiglu_quant_fused: gate_up must be 2-D [T, 2W], got ",
+                gate_up.dim(), "-D");
+    TORCH_CHECK(gate_up.is_contiguous(), "lora_add_swiglu_quant_fused: gate_up must be contiguous");
+    const auto dtype = gate_up.scalar_type();
+    TORCH_CHECK(dtype == at::kBFloat16 || dtype == at::kHalf,
+                "lora_add_swiglu_quant_fused: gate_up must be bf16 or fp16, got ", dtype);
+
+    const int64_t batch = gate_up.size(0);
+    const int64_t two_w = gate_up.size(1);
+    TORCH_CHECK(two_w % 2 == 0, "lora_add_swiglu_quant_fused: gate_up width must be even, got ", two_w);
+    const int64_t width = two_w / 2;
+    TORCH_CHECK(width > 0 && width <= kSwigluQuantMaxWidth, "lora_add_swiglu_quant_fused: W must be in [1, ",
+                kSwigluQuantMaxWidth, "], got ", width);
+    // The kernel's W%64 tail reduce misaligns UB accesses (vector core fault
+    // for tail in {8,40,48,56,...}) or miscomputes the row max (silent
+    // quant corruption for tail 16/48) - bz-ascend sweep 2026-10-14.
+    TORCH_CHECK(width % 64 == 0, "lora_add_swiglu_quant_fused: W must be a multiple of 64, got ", width);
+
+    const bool has_delta = delta.has_value();
+    if (has_delta) {
+        const at::Tensor &d = delta.value();
+        TORCH_CHECK(d.sizes() == gate_up.sizes(), "lora_add_swiglu_quant_fused: delta shape ", d.sizes(),
+                    " must match gate_up ", gate_up.sizes());
+        TORCH_CHECK(d.scalar_type() == dtype,
+                    "lora_add_swiglu_quant_fused: delta dtype ", d.scalar_type(),
+                    " must match gate_up ", dtype);
+        TORCH_CHECK(d.is_contiguous(), "lora_add_swiglu_quant_fused: delta must be contiguous");
+    }
+
+    at::Tensor act = at::empty({batch, width}, gate_up.options());
+    at::Tensor y = at::empty({batch, width}, gate_up.options().dtype(at::kChar));
+    at::Tensor scale = at::empty({batch}, gate_up.options().dtype(at::kFloat));
+    if (batch == 0) {
+        return {act, y, scale};
+    }
+
+    lora_add_swiglu_quant_fused_impl(get_dtype_from_torch(dtype),
+                               c10_npu::getCurrentNPUStream().stream(), gate_up.data_ptr(),
+                               has_delta ? delta.value().data_ptr() : nullptr, act.data_ptr(),
+                               y.data_ptr(), scale.data_ptr(), static_cast<uint32_t>(batch),
+                               static_cast<uint32_t>(width), has_delta ? 1u : 0u,
+                               static_cast<float>(swiglu_limit), CliAivNum());
+    return {act, y, scale};
+}
 
 at::Tensor npu_sign_bits_pack(const at::Tensor& input,
                                    const int64_t size) {
@@ -3012,6 +3803,57 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "sgmv_expand(Tensor! x, Tensor! weight, Tensor! lora_indices, Tensor! seq_len, Tensor! y,"
         "            int slice_offset, int slice_size) -> Tensor");
     ops.impl("sgmv_expand", torch::kPrivateUse1, &vllm_ascend::sgmv_expand);
+
+    ops.def(
+        "add_lora_dense_shrink(Tensor(a!) y, Tensor x, Tensor[] lora_a, Tensor lora_indices,"
+        "                      Tensor seq_len, Tensor token_lora_indices, float scale,"
+        "                      Tensor no_lora, int group_list_type=1) -> ()");
+    ops.impl("add_lora_dense_shrink", torch::kPrivateUse1, &vllm_ascend::add_lora_dense_shrink);
+
+    ops.def(
+        "add_lora_dense_expand(Tensor(a!) out, Tensor y, Tensor[] lora_b, Tensor lora_indices,"
+        "                      Tensor seq_len, Tensor token_lora_indices, int[] output_slices,"
+        "                      int offset_start, bool add_inputs, Tensor no_lora,"
+        "                      int group_list_type=1) -> ()");
+    ops.impl("add_lora_dense_expand", torch::kPrivateUse1, &vllm_ascend::add_lora_dense_expand);
+
+    ops.def(
+        "add_lora_moe_shrink(Tensor x, Tensor[] lora_a, Tensor combined_idx, Tensor group_list,"
+        "                    float scale, Tensor no_lora, bool fully_sharded,"
+        "                    int group_list_type=1) -> (Tensor[] buffers, bool used_gmm)");
+    ops.impl("add_lora_moe_shrink", torch::kPrivateUse1, &vllm_ascend::add_lora_moe_shrink);
+
+    ops.def(
+        "add_lora_moe_expand(Tensor(a!) y, Tensor[] buffers, Tensor[] lora_b,"
+        "                    Tensor combined_idx, Tensor group_list, int[] output_slices,"
+        "                    int offset_start, bool add_inputs, bool used_gmm, Tensor no_lora,"
+        "                    int group_list_type=1) -> ()");
+    ops.impl("add_lora_moe_expand", torch::kPrivateUse1, &vllm_ascend::add_lora_moe_expand);
+
+    // One-time setters (process constants, never re-read/passed per call).
+    // set_lora_gmm_work_threshold is a test hook: production always runs
+    // the kLoraGmmWorkThreshold default.
+    ops.def("set_lora_gmm_work_threshold(int threshold) -> ()");
+    ops.impl("set_lora_gmm_work_threshold", &vllm_ascend::set_lora_gmm_work_threshold);
+
+    ops.def("set_lora_fast_kernel_enabled(bool enabled) -> ()");
+    ops.impl("set_lora_fast_kernel_enabled", &vllm_ascend::set_lora_fast_kernel_enabled);
+
+    ops.def("lora_prefers_gmm(int num_tokens, int width, int rank) -> bool");
+    ops.impl("lora_prefers_gmm", &vllm_ascend::lora_prefers_gmm);
+
+    // fused w13 epilogue: delta add + swiglu + per-token int8 quant
+    ops.def(
+        "lora_add_swiglu_quant_fused(Tensor gate_up, Tensor? delta=None, float swiglu_limit=0.0)"
+        " -> (Tensor act, Tensor y, Tensor scale)");
+    ops.impl("lora_add_swiglu_quant_fused", torch::kPrivateUse1, &vllm_ascend::lora_add_swiglu_quant_fused);
+
+    // combined (lora, expert) gather index for the AllGather MoE-LoRA path
+    ops.def(
+        "build_combined_lora_idx_allgather(Tensor dest, Tensor topk_ids, Tensor lora_indices,"
+        "                       Tensor adapter_enabled, int first_expert_idx,"
+        "                       int num_experts, int top_k) -> Tensor");
+    ops.impl("build_combined_lora_idx_allgather", torch::kPrivateUse1, &vllm_ascend::build_combined_lora_idx_allgather);
 
     ops.def(
         "mla_preprocess(Tensor hiddenState, Tensor wdqkv,"
