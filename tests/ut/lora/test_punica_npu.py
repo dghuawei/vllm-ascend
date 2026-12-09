@@ -145,8 +145,6 @@ def test_add_lora_embedding_skips_when_no_lora() -> None:
 
 
 def test_add_lora_embedding_casts_input_to_fp32() -> None:
-    # add_lora_embedding routes every batch through sgmv_expand with the
-    # prefill metadata (the decode-only bgmv branch is gone).
     wrapper = _make_wrapper(is_prefill=False)
     y = torch.zeros(2, 8)
     x = torch.ones(2, 8, dtype=torch.float16)
