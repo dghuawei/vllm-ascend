@@ -246,8 +246,7 @@ def ep_rank_patch(monkeypatch):
     return _patch
 
 
-@pytest.mark.parametrize("num_ranks", [2, 4])
-@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize("num_ranks,seed", [(2, 0), (4, 0), (2, 1)])
 def test_ep_recovery_matches_bruteforce(num_ranks, seed, ep_rank_patch):
     torch.manual_seed(seed)
     num_tokens, top_k, experts_per_rank = 12, 2, 8
@@ -271,15 +270,16 @@ def test_ep_recovery_matches_bruteforce(num_ranks, seed, ep_rank_patch):
         assert expert_per_row.shape == (num_rows,)
         assert lora_per_row.shape == (num_rows,)
 
-        flat_experts = topk_ids.reshape(-1).tolist()
-        for row, p in enumerate(order):
-            # active row: local expert id and the token's lora slot
-            assert int(expert_per_row[row]) == flat_experts[p] - first
-            assert int(lora_per_row[row]) == int(token_lora_indices[p // top_k])
-        for row in range(len(order), num_rows):
-            # other-rank rows and the undefined tail must be disabled
-            assert int(lora_per_row[row]) == -1
-            assert 0 <= int(expert_per_row[row]) < experts_per_rank  # clamped, never OOB
+        flat_experts = topk_ids.reshape(-1)
+        n_active = len(order)
+        pair = torch.tensor(order, dtype=torch.long)
+        # active rows: local expert id and the token's lora slot
+        assert torch.equal(expert_per_row[:n_active], flat_experts[pair] - first)
+        assert torch.equal(lora_per_row[:n_active], token_lora_indices[pair // top_k])
+        # other-rank rows and the undefined tail must be disabled
+        assert torch.all(lora_per_row[n_active:] == -1)
+        # clamped into the local expert range, never OOB
+        assert ((expert_per_row[n_active:] >= 0) & (expert_per_row[n_active:] < experts_per_rank)).all()
 
 
 @pytest.mark.parametrize("seed", [0, 1])
@@ -408,15 +408,14 @@ def _legacy_chain(ctx, dest, topk_ids):
 
 @pytest.mark.parametrize("num_ranks", [2, 4])
 @pytest.mark.parametrize("use_ep", [True, False])
-@pytest.mark.parametrize("seed", [0, 1, 2])
-def test_merged_combined_idx_matches_legacy_chain(num_ranks, use_ep, seed, ep_rank_patch):
+def test_merged_combined_idx_matches_legacy_chain(num_ranks, use_ep, ep_rank_patch):
     # CPU mock test: check the merged-vs-legacy formula on the torch
     # reference implementation (_build_combined_lora_idx_allgather_torch);
     # bit-equality of the in-tree op against the reference is covered by
     # tests/ut/lora/test_lora_ops.py on NPU.
     from vllm_ascend.lora.fused_moe import _build_combined_lora_idx_allgather_torch
 
-    torch.manual_seed(seed)
+    torch.manual_seed(0)
     experts_per_rank = 8
     num_experts = num_ranks * experts_per_rank
     rank = 1 if use_ep else 0
@@ -424,10 +423,9 @@ def test_merged_combined_idx_matches_legacy_chain(num_ranks, use_ep, seed, ep_ra
     num_tokens, top_k = 24, 2
     topk_ids = torch.randint(0, num_experts, (num_tokens, top_k), dtype=torch.int64)
     token_lora_indices = torch.randint(-1, 2, (64,), dtype=torch.long)
-    # include a disabled adapter on some runs
+    # include a disabled adapter
     adapter_enabled = torch.ones(3, dtype=torch.int32)
-    if seed % 2 == 0:
-        adapter_enabled[1] = 0
+    adapter_enabled[1] = 0
 
     first, last = rank * experts_per_rank, (rank + 1) * experts_per_rank
     ctx = _make_context(

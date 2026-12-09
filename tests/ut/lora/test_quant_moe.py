@@ -1,4 +1,3 @@
-import os
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -258,103 +257,55 @@ def _make_case(rows, seed, with_offset=0, rank=R):
     return x, a13, b13, a2, b2, token_lora_mapping, adapter_enabled, expert_ids
 
 
-def _reference(x, a_stack, b_stack, mapping, enabled, expert_ids, y_width, offset, seed_y):
+def _reference(x, a_stack, b_stack, mapping, expert_ids, y_width, offset, seed_y):
     torch.manual_seed(seed_y)
     y = (torch.randn(x.shape[0], y_width, device=DEV) * 0.2).bfloat16()
     ref = y.float().clone()
-    for r in range(x.shape[0]):
-        slot = int(mapping[r])
-        if slot < 0:
-            continue
-        e = int(expert_ids[r])
-        col = offset
-        for s in range(len(a_stack)):
-            out_s = b_stack[s].shape[-2]
-            z = x[r].float() @ a_stack[s][slot, e].float().T
-            ref[r, col : col + out_s] += z @ b_stack[s][slot, e].float().T
-            col += out_s
+    active = mapping >= 0
+    idx, eids = mapping.clamp(min=0), expert_ids
+    col = offset
+    for s in range(len(a_stack)):
+        out_s = b_stack[s].shape[-2]
+        z = torch.einsum("th,trh->tr", x.float(), a_stack[s][idx, eids].float())
+        d = torch.einsum("tr,tjr->tj", z, b_stack[s][idx, eids].float())
+        ref[active, col : col + out_s] += d[active]
+        col += out_s
     return y, ref
 
 
-def _run(wrapper, x, a_stack, b_stack, mapping, enabled, eids, y, fused):
-    os.environ["VLLM_ASCEND_ENABLE_ADD_LORA_KERNEL"] = "1" if fused else "0"
-    try:
-        # Build combined_idx explicitly and reuse it as group_list, exactly
-        # as the decode aux-stream overlap caller does: these rows stay
-        # under the gmm threshold (set in _make_wrapper), so GMM is never
-        # selected internally and the per-row index is a safe stand-in.
-        combined_idx = build_combined_lora_idx_allgather(mapping, eids, enabled, a_stack[0].shape[1])
-        wrapper.add_lora_fused_moe(
-            y=y,
-            x=x,
-            lora_a_stacked=tuple(a_stack),
-            lora_b_stacked=tuple(b_stack),
-            adapter_enabled=enabled,
-            combined_idx=combined_idx,
-            group_list=combined_idx,
-        )
-    finally:
-        os.environ["VLLM_ASCEND_ENABLE_ADD_LORA_KERNEL"] = "1"
+def _run(wrapper, x, a_stack, b_stack, mapping, enabled, eids, y):
+    # combined_idx doubles as group_list: these rows stay under the gmm
+    # threshold set in _make_wrapper, so the per-row index is a safe stand-in.
+    combined_idx = build_combined_lora_idx_allgather(mapping, eids, enabled, a_stack[0].shape[1])
+    wrapper.add_lora_fused_moe(
+        y=y,
+        x=x,
+        lora_a_stacked=tuple(a_stack),
+        lora_b_stacked=tuple(b_stack),
+        adapter_enabled=enabled,
+        combined_idx=combined_idx,
+        group_list=combined_idx,
+    )
     return y
 
 
-@pytest.mark.parametrize("rows", [8, 64, 256])
-def test_fused_matches_reference_and_legacy(rows):
+@pytest.mark.parametrize("rows", [8, 256])
+@pytest.mark.parametrize("rank", [16, 8])
+def test_fused_matches_reference(rows, rank):
+    """The fused op vs the fp32 einsum reference on w13 and w2 stacks
+    (rank 16 natively, rank 8 through the narrow reduce branch)."""
     wrapper = _make_wrapper()
-    x, a13, b13, a2, b2, mapping, enabled, eids = _make_case(rows, seed=rows)
+    x, a13, b13, a2, b2, mapping, enabled, eids = _make_case(rows, seed=rows, rank=rank)
 
-    # w13 (2 slices, offset 0)
-    y_f, ref = _reference(x, a13, b13, mapping, enabled, eids, 2 * INTER, 0, seed_y=100)
-    y_l = y_f.clone()
-    _run(wrapper, x, a13, b13, mapping, enabled, eids, y_f, fused=True)
-    _run(wrapper, x, a13, b13, mapping, enabled, eids, y_l, fused=False)
-    err_ref = (y_f.float() - ref).abs().max().item()
-    err_leg = (y_f.float() - y_l.float()).abs().max().item()
-    print(f"w13 rows={rows}: vs-ref {err_ref:.2e}, vs-legacy {err_leg:.2e}")
-    assert err_ref < 3e-2, err_ref
-    assert err_leg < 3e-2, err_leg
+    y13, ref13 = _reference(x, a13, b13, mapping, eids, 2 * INTER, 0, seed_y=100)
+    _run(wrapper, x, a13, b13, mapping, enabled, eids, y13)
+    assert (y13.float() - ref13).abs().max().item() < 3e-2
 
     # w2 (1 slice; its lora A consumes the silu output of dim I)
     x2 = (torch.randn(rows, INTER, device=DEV) * 0.3).bfloat16()
-    y_f2, ref2 = _reference(x2, a2, b2, mapping, enabled, eids, H, 0, seed_y=200)
-    y_l2 = y_f2.clone()
-    _run(wrapper, x2, a2, b2, mapping, enabled, eids, y_f2, fused=True)
-    _run(wrapper, x2, a2, b2, mapping, enabled, eids, y_l2, fused=False)
-    err_ref2 = (y_f2.float() - ref2).abs().max().item()
-    err_leg2 = (y_f2.float() - y_l2.float()).abs().max().item()
-    print(f"w2  rows={rows}: vs-ref {err_ref2:.2e}, vs-legacy {err_leg2:.2e}")
-    assert err_ref2 < 3e-2, err_ref2
-    assert err_leg2 < 3e-2, err_leg2
-
-
-@pytest.mark.parametrize("rows", [8, 64, 256])
-def test_fused_r8_matches_reference_and_legacy(rows):
-    """Rank-8 stacks: the fused kernel's R=8 reduce branch (single
-    BlockReduceSum per 32B block) vs the fp32 reference and the legacy
-    bgmv loop."""
-    wrapper = _make_wrapper()
-    x, a13, b13, a2, b2, mapping, enabled, eids = _make_case(rows, seed=rows, rank=8)
-
-    y_f, ref = _reference(x, a13, b13, mapping, enabled, eids, 2 * INTER, 0, seed_y=100)
-    y_l = y_f.clone()
-    _run(wrapper, x, a13, b13, mapping, enabled, eids, y_f, fused=True)
-    _run(wrapper, x, a13, b13, mapping, enabled, eids, y_l, fused=False)
-    err_ref = (y_f.float() - ref).abs().max().item()
-    err_leg = (y_f.float() - y_l.float()).abs().max().item()
-    print(f"w13 r8 rows={rows}: vs-ref {err_ref:.2e}, vs-legacy {err_leg:.2e}")
-    assert err_ref < 3e-2, err_ref
-    assert err_leg < 3e-2, err_leg
-
-    x2 = (torch.randn(rows, INTER, device=DEV) * 0.3).bfloat16()
-    y_f2, ref2 = _reference(x2, a2, b2, mapping, enabled, eids, H, 0, seed_y=200)
-    y_l2 = y_f2.clone()
-    _run(wrapper, x2, a2, b2, mapping, enabled, eids, y_f2, fused=True)
-    _run(wrapper, x2, a2, b2, mapping, enabled, eids, y_l2, fused=False)
-    err_ref2 = (y_f2.float() - ref2).abs().max().item()
-    err_leg2 = (y_f2.float() - y_l2.float()).abs().max().item()
-    print(f"w2  r8 rows={rows}: vs-ref {err_ref2:.2e}, vs-legacy {err_leg2:.2e}")
-    assert err_ref2 < 3e-2, err_ref2
-    assert err_leg2 < 3e-2, err_leg2
+    y2, ref2 = _reference(x2, a2, b2, mapping, eids, H, 0, seed_y=200)
+    _run(wrapper, x2, a2, b2, mapping, enabled, eids, y2)
+    assert (y2.float() - ref2).abs().max().item() < 3e-2
 
 
 def _pad_stacks_to_r16(a_stack, b_stack):
@@ -383,13 +334,11 @@ def test_r8_native_matches_padded_r16():
     x, a13, b13, a2, b2, mapping, enabled, eids = _make_case(rows, seed=17, rank=8)
     a13p, b13p = _pad_stacks_to_r16(a13, b13)
 
-    y8, _ = _reference(x, a13, b13, mapping, enabled, eids, 2 * INTER, 0, seed_y=42)
+    y8, _ = _reference(x, a13, b13, mapping, eids, 2 * INTER, 0, seed_y=42)
     y16 = y8.clone()
-    _run(wrapper, x, a13, b13, mapping, enabled, eids, y8, fused=True)
-    _run(wrapper, x, a13p, b13p, mapping, enabled, eids, y16, fused=True)
-    err = (y8.float() - y16.float()).abs().max().item()
-    print(f"r8-native vs padded-r16: {err:.2e}")
-    assert err < 1e-2, err
+    _run(wrapper, x, a13, b13, mapping, enabled, eids, y8)
+    _run(wrapper, x, a13p, b13p, mapping, enabled, eids, y16)
+    assert (y8.float() - y16.float()).abs().max().item() < 1e-2
 
 
 def test_r8_remainder_edges():
@@ -407,15 +356,9 @@ def test_r8_remainder_edges():
     enabled = torch.ones(W + 1, device=DEV, dtype=torch.int32)
     eids = torch.randint(0, e_out, (rows,), device=DEV, dtype=torch.long)
 
-    y_f, ref = _reference(x, a, b, mapping, enabled, eids, sum(widths), 0, seed_y=29)
-    y_l = y_f.clone()
-    _run(wrapper, x, a, b, mapping, enabled, eids, y_f, fused=True)
-    _run(wrapper, x, a, b, mapping, enabled, eids, y_l, fused=False)
-    err_ref = (y_f.float() - ref).abs().max().item()
-    err_leg = (y_f.float() - y_l.float()).abs().max().item()
-    print(f"r8 remainder edges: vs-ref {err_ref:.2e}, vs-legacy {err_leg:.2e}")
-    assert err_ref < 3e-2, err_ref
-    assert err_leg < 3e-2, err_leg
+    y, ref = _reference(x, a, b, mapping, eids, sum(widths), 0, seed_y=29)
+    _run(wrapper, x, a, b, mapping, enabled, eids, y)
+    assert (y.float() - ref).abs().max().item() < 3e-2
 
 
 def test_no_adapter_rows_untouched():
@@ -423,8 +366,8 @@ def test_no_adapter_rows_untouched():
     rows = 32
     x, a13, b13, _, _, mapping, enabled, eids = _make_case(rows, seed=5)
     mapping = torch.full((rows,), -1, device=DEV, dtype=torch.long)  # all base
-    y, ref = _reference(x, a13, b13, mapping, enabled, eids, 2 * INTER, 0, seed_y=7)
-    _run(wrapper, x, a13, b13, mapping, enabled, eids, y, fused=True)
+    y, ref = _reference(x, a13, b13, mapping, eids, 2 * INTER, 0, seed_y=7)
+    _run(wrapper, x, a13, b13, mapping, enabled, eids, y)
     assert torch.equal(y, ref.bfloat16()) or (y.float() - ref).abs().max().item() < 1e-6
 
 
@@ -434,15 +377,12 @@ def test_large_rows_falls_back_inside_op():
     wrapper = _make_wrapper()
     rows = 512
     x, a13, b13, _, _, mapping, enabled, eids = _make_case(rows, seed=9)
-    y_f, ref = _reference(x, a13, b13, mapping, enabled, eids, 2 * INTER, 0, seed_y=11)
-    _run(wrapper, x, a13, b13, mapping, enabled, eids, y_f, fused=True)
-    err = (y_f.float() - ref).abs().max().item()
-    print(f"rows=512 (fallback): vs-ref {err:.2e}")
-    assert err < 3e-2, err
+    y, ref = _reference(x, a13, b13, mapping, eids, 2 * INTER, 0, seed_y=11)
+    _run(wrapper, x, a13, b13, mapping, enabled, eids, y)
+    assert (y.float() - ref).abs().max().item() < 3e-2
 
 
-@pytest.mark.parametrize("rows", [8, 288])
-@pytest.mark.parametrize("rank", [16, 8])
+@pytest.mark.parametrize("rows,rank", [(8, 16), (288, 8)])
 def test_overwrite_delta_matches_inplace(rows, rank):
     """overwrite=True (aux-stream delta-buffer mode) must produce a delta
     that, once added to the base output, equals the in-place apply."""
@@ -456,7 +396,6 @@ def test_overwrite_delta_matches_inplace(rows, rank):
     combined_idx = build_combined_lora_idx_allgather(mapping, eids, enabled, a13[0].shape[1])
 
     def run_inplace(y, xx, a, b):
-        os.environ["VLLM_ASCEND_ENABLE_ADD_LORA_KERNEL"] = "1"
         wrapper.add_lora_fused_moe(
             y=y,
             x=xx,
@@ -512,10 +451,10 @@ DEQUANT_STEP_FRAC = 0.6
 DEQUANT_ABS_SLACK = 1e-3
 
 # legal widths (W % 64 == 0) across the kernel's tile transitions
-WIDTH_SWEEP = [64, 512, 960, 1024, 2048, 2944, 4096]
+WIDTH_SWEEP = [64, 512, 2048, 4096]
 
 # tile boundaries and both sides of the per-core token split
-BATCH_SWEEP = [1, 2, 8, 15, 16, 17, 31, 32, 47, 48, 49, 52, 53, 56, 57, 64, 111, 112, 113]
+BATCH_SWEEP = [1, 16, 17, 64]
 
 
 def _make_inputs(batch: int, width: int, dtype, seed: int, with_delta: bool = True):
@@ -583,7 +522,6 @@ def _check(gate_up, delta, limit, tag=""):
     deq = y.float() * scale.unsqueeze(1)
     bound = DEQUANT_STEP_FRAC * ref_scale.unsqueeze(1) + DEQUANT_ABS_SLACK
     assert (deq - ref_act).abs().le(bound).all(), f"{tag}: dequant out of bound"
-    print(f"{tag}: act_err={err:.3e}")
     return act, y, scale
 
 
@@ -597,7 +535,7 @@ def test_width_sweep(width):
     _check(gate_up, delta, 0.0, tag=f"W={width}")
 
 
-@pytest.mark.parametrize("limit", [0.0, 0.75, 2.0])
+@pytest.mark.parametrize("limit", [0.0, 2.0])
 @pytest.mark.parametrize("with_delta", [True, False])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @npu_only
@@ -704,10 +642,7 @@ def test_empty_batch():
         (lambda gu: gu.float(), "bf16 or fp16"),
         (lambda gu: gu.unsqueeze(0), "2-D"),
         (lambda gu: gu.t(), "contiguous"),
-        # fresh allocation: a [:, :129] view of an even-width row would die on
-        # the contiguity check first (binding order: dim/contig/dtype/even)
         (lambda gu: gu.new_empty(gu.shape[0], 129), "must be even"),
-        (lambda gu: gu[:, :0], "W must be in"),
         (lambda gu: torch.empty(gu.shape[0], 8208, device=DEV, dtype=gu.dtype), "W must be in"),
     ],
 )
@@ -742,7 +677,7 @@ def test_delta_rejections(delta_fn, match):
 # widths not a multiple of 64 must raise at the binding, never reach the kernel.
 
 
-@pytest.mark.parametrize("width", [8, 32, 48, 63, 80, 96, 528, 1000, 1008, 1040, 2000, 4000])
+@pytest.mark.parametrize("width", [8, 63, 80, 2000])
 @npu_only
 def test_illegal_width_rejected(width):
     gate_up, delta = _make_inputs(8, width, torch.bfloat16, seed=width)

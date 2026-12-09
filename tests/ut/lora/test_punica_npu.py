@@ -11,6 +11,7 @@ kernel ran inside it.
 """
 
 import unittest.mock as um
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -291,135 +292,170 @@ def _shrink_ref(x, a, slots, experts, out_width_layout):
                       'stacked' -> [1, T, r] (bgmv stacked buffer slice 0).
     """
     T = x.shape[0]
+    r = a.shape[2]
+    z = torch.einsum("th,trh->tr", x.float(), a[slots.clamp(min=0), experts].float())
     if out_width_layout == "flat":
-        out = torch.zeros(T, L * a.shape[2], dtype=torch.float32, device=DEV)
-        for t in range(T):
-            slot = int(slots[t])
-            if slot < 0:
-                continue
-            out[t, slot * a.shape[2] : (slot + 1) * a.shape[2]] = x[t].float() @ a[slot, int(experts[t])].float().T
+        out = torch.zeros(T, L * r, dtype=torch.float32, device=DEV)
+        for slot_id in range(L):
+            m = slots == slot_id
+            out[m, slot_id * r : (slot_id + 1) * r] = z[m]
         return out
-    out = torch.zeros(1, T, a.shape[2], dtype=torch.float32, device=DEV)
-    for t in range(T):
-        slot = int(slots[t])
-        if slot < 0:
-            continue
-        out[0, t] = x[t].float() @ a[slot, int(experts[t])].float().T
+    out = torch.zeros(1, T, r, dtype=torch.float32, device=DEV)
+    out[0, slots >= 0] = z[slots >= 0]
     return out
 
 
 def _expand_ref(y, shrink, b, slots, experts, slice_out, offset):
     """shrink is in the flat [T, L*R] layout; slice the slot block per row."""
     ref = y.float().clone()
-    T = shrink.shape[0]
-    for t in range(T):
-        slot = int(slots[t])
-        if slot < 0:
-            continue
-        z = shrink[t, slot * R : (slot + 1) * R]
-        ref[t, offset : offset + slice_out[0]] += z @ b[0][slot, int(experts[t])].float().T
+    active = slots >= 0
+    idx, eids = slots.clamp(min=0), experts
+    zs = torch.zeros(shrink.shape[0], R, dtype=torch.float32, device=DEV)
+    for slot_id in range(L):
+        m = slots == slot_id
+        zs[m] = shrink[m, slot_id * R : (slot_id + 1) * R]
+    d = torch.einsum("tr,tjr->tj", zs, b[0][idx, eids].float())
+    ref[active, offset : offset + slice_out[0]] += d[active]
     return ref
 
 
 @pytest.mark.parametrize("gmm", [True, False])
-@pytest.mark.parametrize("w13", [True, False])
-def test_two_op_fully_sharded(gmm: bool, w13: bool, expect_gmm: bool | None = None) -> None:
-    """expect_gmm: the dispatch the mocks must emulate; defaults to gmm.
-    The narrow-shard test passes gmm=False, expect_gmm=True to prove the
-    BGMV_MIN_RANK guard overrides the decode flag."""
-    if expect_gmm is None:
-        expect_gmm = gmm
+@pytest.mark.parametrize("narrow", [False, True])
+def test_w13_two_op(gmm: bool, narrow: bool) -> None:
+    """w13-style fully-sharded apply: rank-sharded lora_a -> all_gather.
+
+    The narrow case (R=16, TP=8 -> R_LOC=2) is the production shape for
+    max_lora_rank 16 on the decode dispatch.
+    """
+    r_full, r_loc = (16, R2_LOC) if narrow else (R, R_LOC)
     torch.manual_seed(7)
     T = 48
     slots, experts, combined, group_list = _routing(T, 11)
 
-    if w13:
-        # A rank-sharded [L, E, R_LOC, H]; x replicated across ranks;
-        # B column-sharded per slice [L, E, I_LOC, R].
-        a_shards = [[(torch.randn(L, E, R_LOC, H, device=DEV) * 0.05).bfloat16() for _ in range(TP)] for _ in range(2)]
-        b = [(torch.randn(L, E, I_LOC, R, device=DEV) * 0.05).bfloat16() for _ in range(2)]
-        x = (torch.randn(T, H, device=DEV) * 0.3).bfloat16()
-        y = (torch.randn(T, 2 * I_LOC, device=DEV) * 0.2).bfloat16()
-        a_stacked = tuple(s[0] for s in a_shards)  # rank-0 tensors for the op
-        slice_out = [bb.shape[2] for bb in b]
-        offset = 0
-        partials = [
-            [_shrink_ref(x, a_shards[s][r], slots, experts, "flat" if expect_gmm else "stacked") for r in range(1, TP)]
-            for s in range(2)
-        ]
+    a_shards = [[(torch.randn(L, E, r_loc, H, device=DEV) * 0.05).bfloat16() for _ in range(TP)] for _ in range(2)]
+    b = [(torch.randn(L, E, I_LOC, r_full, device=DEV) * 0.05).bfloat16() for _ in range(2)]
+    x = (torch.randn(T, H, device=DEV) * 0.3).bfloat16()
+    y = (torch.randn(T, 2 * I_LOC, device=DEV) * 0.2).bfloat16()
+    a_stacked = tuple(s[0] for s in a_shards)  # rank-0 tensors for the op
+    slice_out = [bb.shape[2] for bb in b]
+    partials = [
+        [_shrink_ref(x, a_shards[s][r], slots, experts, "flat" if gmm else "stacked") for r in range(1, TP)]
+        for s in range(2)
+    ]
 
-        def fake_gather(v, dim=-1):
-            # gmm: per-slice [T, L, R_LOC] view; bgmv: stacked [S, T, R_LOC]
-            if expect_gmm:
-                assert v.shape == (T, L, R_LOC)
-                s = fake_gather.slice_idx
-                fake_gather.slice_idx += 1
-                parts = [v] + [p.view(T, L, R_LOC) for p in partials[s]]
-                return torch.cat(parts, dim=-1)
-            assert v.shape == (2, T, R_LOC)
-            parts = [v]
-            for r in range(1, TP):
-                stacked_r = torch.cat([partials[s][r - 1] for s in range(2)], dim=0)
-                parts.append(stacked_r)
+    def fake_gather(v, dim=-1):
+        # gmm: per-slice [T, L, r_loc] view; bgmv: stacked [S, T, r_loc]
+        if gmm:
+            assert v.shape == (T, L, r_loc)
+            s = fake_gather.slice_idx
+            fake_gather.slice_idx += 1
+            parts = [v] + [p.view(T, L, r_loc) for p in partials[s]]
             return torch.cat(parts, dim=-1)
+        assert v.shape == (2, T, r_loc)
+        parts = [v]
+        for r in range(1, TP):
+            stacked_r = torch.cat([partials[s][r - 1] for s in range(2)], dim=0)
+            parts.append(stacked_r)
+        return torch.cat(parts, dim=-1)
 
-        def fake_reduce(v):
-            raise AssertionError("w13 must all_gather, not all_reduce")
+    def fake_reduce(v):
+        raise AssertionError("w13 must all_gather, not all_reduce")
 
-        # reference: unsharded A = rank-shards concatenated on the rank axis
-        a_full = [torch.cat(s, dim=2).contiguous() for s in a_shards]
-        shrink_full = [_shrink_ref(x, a_full[s], slots, experts, "flat") for s in range(2)]
-        ref = y.float().clone()
-        for t in range(T):
-            slot = int(slots[t])
-            if slot < 0:
-                continue
-            col = 0
-            for s in range(2):
-                ref[t, col : col + slice_out[s]] += (
-                    shrink_full[s][t, slot * R : (slot + 1) * R] @ b[s][slot, int(experts[t])].float().T
-                )
-                col += slice_out[s]
-    else:
-        # A unsharded over the rank-local input slice [L, E, R, I_LOC];
-        # per-rank x differs; B output-sharded [L, E, H_LOC, R].
-        a = (torch.randn(L, E, R, I_LOC, device=DEV) * 0.05).bfloat16()
-        b = [(torch.randn(L, E, H_LOC, R, device=DEV) * 0.05).bfloat16()]
-        xs = [(torch.randn(T, I_LOC, device=DEV) * 0.3).bfloat16() for _ in range(TP)]
-        x = xs[0]
-        y = (torch.randn(T, H_LOC, device=DEV) * 0.2).bfloat16()
-        a_stacked = (a,)
-        slice_out = [b[0].shape[2]]
-        offset = 0  # tp_rank 0
-        partials = [_shrink_ref(xs[r], a, slots, experts, "flat" if expect_gmm else "stacked") for r in range(1, TP)]
-
-        def fake_gather(v, dim=-1):
-            raise AssertionError("w2 must all_reduce, not all_gather")
-
-        def fake_reduce(v):
-            if expect_gmm:
-                assert v.shape == (T, L * R)
-                extra = torch.zeros_like(v)
-                for p in partials:
-                    extra += p
-                return v + extra
-            assert v.shape == (1, T, R)
-            out = v.clone()
-            for p in partials:
-                out += p
-            return out
-
-        # sum of per-rank partials == shrink over the full input (A identical
-        # across ranks; each rank sees a different input-slice)
-        summed = None
-        for xr in xs:
-            p = _shrink_ref(xr, a, slots, experts, "flat")
-            summed = p if summed is None else summed + p
-        ref = _expand_ref(y, summed, b, slots, experts, slice_out, offset)
+    # reference: unsharded A = rank-shards concatenated on the rank axis
+    a_full = [torch.cat(s, dim=2).contiguous() for s in a_shards]
+    shrink_full = [_shrink_ref(x, a_full[s], slots, experts, "flat") for s in range(2)]
+    active = slots >= 0
+    idx, eids = slots.clamp(min=0), experts
+    ref = y.float().clone()
+    col = 0
+    for s in range(2):
+        zs = torch.zeros(T, r_full, dtype=torch.float32, device=DEV)
+        for slot_id in range(L):
+            m = slots == slot_id
+            zs[m] = shrink_full[s][m, slot_id * r_full : (slot_id + 1) * r_full]
+        d = torch.einsum("tr,tjr->tj", zs, b[s][idx, eids].float())
+        ref[active, col : col + slice_out[s]] += d[active]
+        col += slice_out[s]
 
     wrapper = _make_fs_wrapper(gmm, T)
     y_out = y.clone()
     fake_gather.slice_idx = 0
+    with _fs_collective_patches(fake_gather, fake_reduce):
+        ret = wrapper.add_lora_fused_moe(
+            y=y_out,
+            x=x,
+            lora_a_stacked=a_stacked,
+            lora_b_stacked=tuple(b),
+            expert_ids=None,
+            adapter_enabled=torch.ones(L + 1, device=DEV, dtype=torch.int32),
+            fully_sharded=True,
+            token_lora_mapping=combined.to(DEV),
+            combined_idx=combined.to(DEV),
+            group_list=group_list.to(DEV),
+            group_list_type=1,
+            offset=0,
+        )
+        assert ret is None, "add_lora_moe_expand folds in place and always returns None"
+
+    err = (y_out.float() - ref).abs().max().item()
+    assert err < 5e-2, f"w13-{'gmm' if gmm else 'bgmv'} narrow={narrow} max_err={err}"
+
+
+@pytest.mark.parametrize("gmm", [True, False])
+def test_w2_two_op(gmm: bool) -> None:
+    """w2-style fully-sharded apply: unsharded lora_a over the rank-local
+    input slice -> all_reduce of partial sums."""
+    torch.manual_seed(7)
+    T = 48
+    slots, experts, combined, group_list = _routing(T, 11)
+
+    a = (torch.randn(L, E, R, I_LOC, device=DEV) * 0.05).bfloat16()
+    b = [(torch.randn(L, E, H_LOC, R, device=DEV) * 0.05).bfloat16()]
+    xs = [(torch.randn(T, I_LOC, device=DEV) * 0.3).bfloat16() for _ in range(TP)]
+    x = xs[0]
+    y = (torch.randn(T, H_LOC, device=DEV) * 0.2).bfloat16()
+    partials = [_shrink_ref(xs[r], a, slots, experts, "flat" if gmm else "stacked") for r in range(1, TP)]
+
+    def fake_gather(v, dim=-1):
+        raise AssertionError("w2 must all_reduce, not all_gather")
+
+    def fake_reduce(v):
+        if gmm:
+            assert v.shape == (T, L * R)
+            return v + sum(partials)
+        assert v.shape == (1, T, R)
+        return v + sum(partials)
+
+    # sum of per-rank partials == shrink over the full input (A identical
+    # across ranks; each rank sees a different input-slice)
+    summed = sum(_shrink_ref(xr, a, slots, experts, "flat") for xr in xs)
+    ref = _expand_ref(y, summed, b, slots, experts, [b[0].shape[2]], 0)
+
+    wrapper = _make_fs_wrapper(gmm, T)
+    y_out = y.clone()
+    with _fs_collective_patches(fake_gather, fake_reduce):
+        ret = wrapper.add_lora_fused_moe(
+            y=y_out,
+            x=x,
+            lora_a_stacked=(a,),
+            lora_b_stacked=tuple(b),
+            expert_ids=None,
+            adapter_enabled=torch.ones(L + 1, device=DEV, dtype=torch.int32),
+            fully_sharded=True,
+            token_lora_mapping=combined.to(DEV),
+            combined_idx=combined.to(DEV),
+            group_list=group_list.to(DEV),
+            group_list_type=1,
+            offset=0,  # tp_rank 0
+        )
+        assert ret is None, "add_lora_moe_expand folds in place and always returns None"
+
+    err = (y_out.float() - ref).abs().max().item()
+    assert err < 5e-2, f"w2-{'gmm' if gmm else 'bgmv'} max_err={err}"
+
+
+@contextmanager
+def _fs_collective_patches(fake_gather, fake_reduce):
     with (
         um.patch(
             "vllm_ascend.lora.punica_npu.tensor_model_parallel_all_gather",
@@ -434,49 +470,7 @@ def test_two_op_fully_sharded(gmm: bool, w13: bool, expect_gmm: bool | None = No
             return_value=TP,
         ),
     ):
-        ret = wrapper.add_lora_fused_moe(
-            y=y_out,
-            x=x,
-            lora_a_stacked=a_stacked,
-            lora_b_stacked=tuple(b),
-            expert_ids=None,
-            adapter_enabled=torch.ones(L + 1, device=DEV, dtype=torch.int32),
-            fully_sharded=True,
-            token_lora_mapping=combined.to(DEV),
-            combined_idx=combined.to(DEV),
-            group_list=group_list.to(DEV),
-            group_list_type=1,
-            offset=offset,
-        )
-        # Return contract: the gmm-expand-cannot-accumulate-into-its-own-
-        # output case (a covers-y fully-sharded gmm dispatch) is now folded
-        # into y entirely inside add_lora_moe_expand (a scratch buffer +
-        # explicit fold), so this always returns None regardless of gmm/bgmv.
-        assert ret is None, "add_lora_moe_expand folds in place and always returns None"
-
-    err = (y_out.float() - ref).abs().max().item()
-    name = f"{'w13' if w13 else 'w2'}-{'gmm' if gmm else 'bgmv'}"
-    print(f"{name}: T={T} err={err:.3e}")
-    assert err < 5e-2, f"{name} max_err={err}"
-
-
-def test_two_op_narrow_rank_shard_bgmv() -> None:
-    """R/tp < 8 must work on the bgmv decode path (kernel CopyOutPad fix).
-
-    bgmv_shrink's per-row store used DataCopy, which silently drops copies
-    that are not 32B-aligned (rank < 8 fp32 elements); it now routes through
-    DataCopyPad. This test uses R = 16, TP = 8 -> R_LOC = 2, the production
-    fully-sharded shape for max_lora_rank 16, on the decode (bgmv) dispatch.
-    The expand input is the gathered full rank (16), which bgmv_expand's
-    reduce tree supports.
-    """
-    saved = {k: globals()[k] for k in ("R", "R_LOC", "IN_D", "I_LOC", "H", "H_LOC")}
-    try:
-        globals().update(R=16, R_LOC=R2_LOC, I=1024, I_LOC=1024 // TP, H=1024, H_LOC=1024 // TP)
-        # decode-shaped batch with gmm disabled: bgmv must be correct
-        test_two_op_fully_sharded(False, True, expect_gmm=False)
-    finally:
-        globals().update(saved)
+        yield
 
 
 @pytest.mark.parametrize("gmm", [True, False])
@@ -499,13 +493,13 @@ def test_w2_partial_expand_fold(gmm: bool) -> None:
     xs = [(torch.randn(T, I2_LOC, device=DEV) * 0.3).bfloat16() for _ in range(TP)]
     y0 = (torch.randn(T, H, device=DEV) * 0.2).bfloat16()  # full-width partial
 
+    active = slots >= 0
+    idx, eids = slots.clamp(min=0), experts
+
     def partial_z(xr):
+        z = torch.einsum("th,trh->tr", xr.float(), a[idx, eids].float())
         out = torch.zeros(T, R_, dtype=torch.float32, device=DEV)
-        for t in range(T):
-            s = int(slots[t])
-            if s < 0:
-                continue
-            out[t] = xr[t].float() @ a[s, int(experts[t])].float().T
+        out[active] = z[active]
         return out
 
     def fake_gather(v, dim=-1):
@@ -519,20 +513,7 @@ def test_w2_partial_expand_fold(gmm: bool) -> None:
 
     wrapper = _make_fs_wrapper(gmm, T)
     y_out = y0.clone()
-    with (
-        um.patch(
-            "vllm_ascend.lora.punica_npu.tensor_model_parallel_all_gather",
-            side_effect=fake_gather,
-        ),
-        um.patch(
-            "vllm_ascend.lora.punica_npu.tensor_model_parallel_all_reduce",
-            side_effect=fake_reduce,
-        ),
-        um.patch(
-            "vllm_ascend.lora.punica_npu.get_tensor_model_parallel_world_size",
-            return_value=TP,
-        ),
-    ):
+    with _fs_collective_patches(fake_gather, fake_reduce):
         wrapper.add_lora_fused_moe(
             y=y_out,
             x=xs[0],
@@ -554,12 +535,9 @@ def test_w2_partial_expand_fold(gmm: bool) -> None:
     ref = y0.float() * TP
     for r in range(TP):
         z = partial_z(xs[r])
+        d = torch.einsum("tr,tjr->tj", z, b_all[r][idx, eids].float())
         blk = torch.zeros(T, H // TP, dtype=torch.float32, device=DEV)
-        for t in range(T):
-            s = int(slots[t])
-            if s < 0:
-                continue
-            blk[t] = z[t] @ b_all[r][s, int(experts[t])].float().T
+        blk[active] = d[active]
         ref[:, r * (H // TP) : (r + 1) * (H // TP)] += blk
 
     # y_out is rank-0's partial: y0 + block-0 delta; ref - (TP-1)*y0 gives
@@ -568,8 +546,8 @@ def test_w2_partial_expand_fold(gmm: bool) -> None:
     expected = (ref - (TP - 1) * y0.float()).clone()
     expected[:, H // TP :] = y0.float()[:, H // TP :]
     err = (y_out.float() - expected).abs().max().item()
-    print(f"w2-fold gmm={int(gmm)}: no-collective={ar_called['n'] == 0} err={err:.3e}")
     assert err < 5e-2, err
+    assert ar_called["n"] == 0
 
 
 @pytest.mark.parametrize("gmm", [False, True])
@@ -615,20 +593,7 @@ def test_phase_split_matches_full(gmm: bool, w13: bool) -> None:
 
     wrapper = _make_fs_wrapper(gmm, T)
     y0 = (torch.randn(T, y_w, device=DEV) * 0.2).bfloat16()
-    with (
-        um.patch(
-            "vllm_ascend.lora.punica_npu.tensor_model_parallel_all_gather",
-            side_effect=fake_gather,
-        ),
-        um.patch(
-            "vllm_ascend.lora.punica_npu.tensor_model_parallel_all_reduce",
-            side_effect=fake_reduce,
-        ),
-        um.patch(
-            "vllm_ascend.lora.punica_npu.get_tensor_model_parallel_world_size",
-            return_value=TP,
-        ),
-    ):
+    with _fs_collective_patches(fake_gather, fake_reduce):
         y_full = y0.clone()
         wrapper.add_lora_fused_moe(y=y_full, **kw)
         y_phased = y0.clone()

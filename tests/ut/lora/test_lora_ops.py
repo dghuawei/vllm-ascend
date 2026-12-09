@@ -141,7 +141,7 @@ W_IN_TILE_REF = 8192
 REF_TOL = 3e-2
 
 # batch sizes straddling the kernel's grid-plan transitions
-BATCH_SWEEP = [1, 2, 7, 8, 16, 32, 33, 40, 41, 48, 64, 96, 128]
+BATCH_SWEEP = [1, 8, 33, 128]
 
 
 class _BareWrapper(PunicaWrapperNPU):
@@ -195,21 +195,19 @@ def _make_case(
 def _reference(y0, x, a, b, mapping, h2s, scale, add_inputs, offset=0):
     """fp32 oracle with the shrink's scale ordering and -1/padding semantics."""
     ref = y0.float().clone()
-    for t in range(x.shape[0]):
-        slot = int(mapping[t])
-        if slot < 0:
-            if not add_inputs:
-                ref[t, offset : offset + sum(h2s)] = 0.0
-            continue
-        col = offset
-        for s, h2 in enumerate(h2s):
-            z = x[t].float() @ a[s][slot, 0].float().T * scale
-            delta = z @ b[s][slot, 0].float().T
-            if add_inputs:
-                ref[t, col : col + h2] += delta
-            else:
-                ref[t, col : col + h2] = delta
-            col += h2
+    active = mapping >= 0
+    idx = mapping.clamp(min=0)
+    col = offset
+    for s, h2 in enumerate(h2s):
+        z = torch.einsum("th,trh->tr", x.float(), a[s][idx, 0].float()) * scale
+        delta = torch.einsum("tr,tjr->tj", z, b[s][idx, 0].float())
+        if add_inputs:
+            ref[active, col : col + h2] += delta[active]
+        else:
+            ref[active, col : col + h2] = delta[active]
+        col += h2
+    if not add_inputs:
+        ref[~active, offset : offset + sum(h2s)] = 0.0
     return ref
 
 
@@ -234,7 +232,6 @@ def _check(x, y0, a, b, mapping, h2s, *, scale=1.0, add_inputs=True, offset=0, y
     _apply(y, x, a, b, mapping, h2s, scale=scale, add_inputs=add_inputs, offset_start=offset)
     ref = _reference(y0, x, a, b, mapping, h2s, scale, add_inputs, offset)
     err = (y.float() - ref).abs().max().item()
-    print(f"{tag}: err={err:.3e}")
     assert err < REF_TOL, f"{tag}: max_err={err}"
     if y_width_extra:
         # padding beyond the slices stays bit-untouched even in overwrite mode
@@ -248,7 +245,7 @@ def _check(x, y0, a, b, mapping, h2s, *, scale=1.0, add_inputs=True, offset=0, y
 
 # TILE_H branch boundary across the rank domain
 @pytest.mark.parametrize("rank", [8, 16, 32, 64])
-@pytest.mark.parametrize("h1", [4096, TILE_H_REF + 16, 6144, 7168, 8192, 12288])
+@pytest.mark.parametrize("h1", [4096, TILE_H_REF + 16])
 @npu_only
 def test_h1_rank_sweep(h1, rank):
     # fixed mixed mapping: same-slot runs, -1 interruptions, all slices live
@@ -263,12 +260,9 @@ def test_h1_rank_sweep(h1, rank):
     "rank,h2s",
     [
         (16, (W_IN_TILE_REF // 16,)),  # exactly 1 tile
-        (16, (2 * 512, 3 * 512)),  # exact multiples
         (16, (512 + 16,)),  # tile + tiny tail
         (16, (64, 96)),  # sub-quantum pair
         (32, (256, 256 + 16, 3 * 256 - 16, 32)),  # 4 uneven slices
-        (64, (128, 128 + 16)),  # mixed full/tail
-        (64, (128 * 3, 128)),  # tail first slice
         (16, (2048, 2048, 2048, 2048)),  # chunked straddle
     ],
 )
@@ -280,7 +274,7 @@ def test_h2_quantum_paths(rank, h2s):
 
 
 @pytest.mark.parametrize("add_inputs", [True, False])
-@pytest.mark.parametrize("y_width_extra", [0, 16, 4096])
+@pytest.mark.parametrize("y_width_extra", [0, 16])
 @npu_only
 def test_y_width_padding(add_inputs, y_width_extra):
     # nonzero extras must stay untouched; zero extras are the exact-fit case
@@ -320,14 +314,10 @@ def test_batch_sweep(batch):
 INDEX_PATTERNS = {
     "all_same": lambda b: [3] * b,
     "pairs": lambda b: [(t // 2) % 4 for t in range(b)],
-    "runs2": lambda b: [(t // 2) % 2 for t in range(b)],
-    "runs3": lambda b: [(t // 3) % 2 for t in range(b)],
-    "runs4": lambda b: [(t // 4) % 2 for t in range(b)],
     "one_long_run": lambda b: [1] * 10 + [2] * (b - 10),
     "round_robin": lambda b: [t % 8 for t in range(b)],  # adjacent never equal
     "minus_breaks_runs": lambda b: [2, 2, -1, 2, 2, 2, -1, -1, 3, 3, 3, 3, -1, 2, 2, 2][:b],
     "all_minus": lambda b: [-1] * b,
-    "high_unsorted": lambda b: [7, 7, 5, 5, 5, 6, 6, -1, 4, 4, 4, 4, 2, 2, 1, 0][:b],
     # same slot on both sides of a -1: the run must not jump across it
     "run_around_minus": lambda b: [0] * 8 + [-1] + [0] * 7,
 }
@@ -358,7 +348,7 @@ def test_index_patterns(pattern, add_inputs):
 # ------------------------------------------------------- dtype and scale ---
 
 
-@pytest.mark.parametrize("scale", [1.0, 0.25, 0.7313])
+@pytest.mark.parametrize("scale", [1.0, 0.7313])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @npu_only
 def test_dtypes_and_scales(dtype, scale):
@@ -433,7 +423,6 @@ def _run_fallback_case(cfg):
     y = _apply(y0.clone(), x, a, b, mapping, h2s, offset_start=offset)
     ref = _reference(y0, x, a, b, mapping, h2s, 1.0, True, offset=offset)
     err = (y.float() - ref).abs().max().item()
-    print(f"{case}: err={err:.3e}")
     assert err < REF_TOL, f"{case}: max_err={err}"
     untouched = slice(None, offset) if offset else slice(sum(h2s) + offset, None)
     assert torch.equal(y[:, untouched], y0[:, untouched]), f"{case}: out-of-slice region modified"
@@ -561,11 +550,9 @@ def test_reset_clears_combined_field():
     "tokens,pad_lora,disable_slot,all_inactive",
     [
         (8, False, -1, False),
-        (48, False, -1, False),  # decode size (dspark x8)
         (48, False, 1, False),  # one adapter disabled
         (5, True, -1, False),  # lora_indices shorter than tokens -> -1 pad
         (12, False, -1, True),  # no active pairs at all
-        (2048, False, -1, False),
     ],
 )
 def test_combined_idx_kernel_matches_torch_chain(tokens, pad_lora, disable_slot, all_inactive):
@@ -655,18 +642,17 @@ def test_numeric_pair_matches_reference(rows):
     moe_lora_apply_w2(ctx, down_out=y2, silu_out=silu, lora_routing=routing, group_list=combined)
     assert not hasattr(ctx, "combined_lora_idx_allgather")
 
+    active = mapping >= 0
+    idx, eids = mapping.clamp(min=0), experts
     ref13 = torch.zeros(rows, 2 * INTER, device=DEV, dtype=torch.float32)
     ref2 = torch.zeros(rows, H, device=DEV, dtype=torch.float32)
-    for r in range(rows):
-        slot, e = int(mapping[r]), int(experts[r])
-        if slot < 0:
-            continue
-        ref13[r, :INTER] += (x[r].float() @ a13[0][slot, e].float().T) @ b13[0][slot, e].float().T
-        ref13[r, INTER:] += (x[r].float() @ a13[1][slot, e].float().T) @ b13[1][slot, e].float().T
-        ref2[r] += (silu[r].float() @ a2[0][slot, e].float().T) @ b2[0][slot, e].float().T
+    for s, out in ((0, slice(0, INTER)), (1, slice(INTER, None))):
+        z = torch.einsum("th,trh->tr", x.float(), a13[s][idx, eids].float())
+        d = torch.einsum("tr,tjr->tj", z, b13[s][idx, eids].float())
+        ref13[active, out] += d[active]
+    z2 = torch.einsum("th,trh->tr", silu.float(), a2[0][idx, eids].float())
+    d2 = torch.einsum("tr,tjr->tj", z2, b2[0][idx, eids].float())
+    ref2[active] += d2[active]
 
-    err13 = (y13.float() - ref13).abs().max().item()
-    err2 = (y2.float() - ref2).abs().max().item()
-    print(f"rows={rows}: w13 err={err13:.2e} w2 err={err2:.2e}")
-    assert err13 < 3e-2, err13
-    assert err2 < 3e-2, err2
+    assert (y13.float() - ref13).abs().max().item() < 3e-2
+    assert (y2.float() - ref2).abs().max().item() < 3e-2

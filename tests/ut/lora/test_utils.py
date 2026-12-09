@@ -66,19 +66,9 @@ def test_gather_by_row_permutation_matches_argsort():
         values = torch.randint(-1, 3, (n,), generator=g)
         perm = torch.randperm(n, generator=g)
         # full permutation
-        assert torch.equal(_gather_by_row_permutation(values, perm), values[torch.argsort(perm)])
-        # -1 entries sort first, exactly like plain argsort (identical op
-        # modulo the fp32 key cast).
-        m = perm.clone()
-        m[-3:] = -1
-        out = _gather_by_row_permutation(values, m)
-        ref = values[torch.argsort(m)]
-        assert torch.equal(out, ref)
-
-
-def test_gather_by_row_permutation_shapes_value_independent():
-    for n in (8, 64, 257):
-        values = torch.zeros(n, dtype=torch.long)
-        m = torch.randperm(n)
-        out = _gather_by_row_permutation(values, m)
+        out = _gather_by_row_permutation(values, perm)
         assert out.shape == (n,)
+        assert torch.equal(out, values[torch.argsort(perm)])
+        # -1 entries sort first, exactly like plain argsort
+        perm[-3:] = -1
+        assert torch.equal(_gather_by_row_permutation(values, perm), values[torch.argsort(perm)])
