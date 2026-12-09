@@ -7,11 +7,18 @@ import vllm_ascend.vllm_ascend_C  # noqa: F401  (registers torch.ops._C_ascend)
 
 from vllm_ascend.lora.fused_moe import (
     AscendFusedMoEWithLoRA,
+    _assert_ascend_moe_lora_supported,
     _recover_moe_lora_routing_all2all,
     _recover_moe_lora_routing_allgather,
+    all2all_lora_indices,
     has_lora,
     moe_lora_apply_w2,
     moe_lora_apply_w13,
+    postprocess_lora_indices,
+    prepare_lora_indices,
+    preprocess_lora_indices,
+    reset_lora_indices,
+    sync_lora_context,
 )
 from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
 
@@ -194,6 +201,156 @@ def test_decode_metadata_refreshes_no_lora(index_mapping, lora_index_to_id, expe
         100,
     )
     assert wrapper.no_lora is expected_no_lora
+
+
+def _make_base_layer(*, num_local_experts=256, is_act_and_mul=True, shared_experts=None, use_ep=False):
+    return SimpleNamespace(
+        moe_config=SimpleNamespace(
+            hidden_dim=4096,
+            num_local_experts=num_local_experts,
+            num_experts=num_local_experts,
+            intermediate_size_per_partition=256,
+            experts_per_token=8,
+            moe_parallel_config=SimpleNamespace(tp_size=8, tp_rank=3, ep_rank=0, use_ep=use_ep),
+            is_act_and_mul=is_act_and_mul,
+        ),
+        _shared_experts=shared_experts,
+    )
+
+
+def test_all2all_lora_indices_restores_dtype_after_exchange() -> None:
+    context = SimpleNamespace(permuted_lora_indices=torch.tensor([1, 2], dtype=torch.int32))
+    exchanged = torch.tensor([7, 8], dtype=torch.int64)
+    handle = Mock()
+    with patch(
+        "vllm_ascend.ops.fused_moe.moe_utils.async_all_to_all",
+        return_value=(None, exchanged, handle),
+    ) as all_to_all:
+        all2all_lora_indices(context, output_splits="out", input_splits="in", ep_group="ep")
+
+    all_to_all.assert_called_once_with(context.permuted_lora_indices, "out", "in", "ep")
+    handle.wait.assert_called_once()
+    assert torch.equal(context.exchanged_lora_indices, torch.tensor([7, 8], dtype=torch.int32))
+    assert context.exchanged_lora_indices.dtype == torch.int32
+
+
+def test_all2all_lora_indices_skips_missing_permuted() -> None:
+    context = SimpleNamespace()
+    all2all_lora_indices(context, output_splits=None, input_splits=None, ep_group=None)
+    assert not hasattr(context, "exchanged_lora_indices")
+
+
+def test_all2all_routing_rejects_misaligned_metadata() -> None:
+    context = SimpleNamespace(
+        local_num_experts=2,
+        exchanged_lora_indices=torch.tensor([0]),
+    )
+    with pytest.raises(AssertionError, match="misaligned"):
+        _recover_moe_lora_routing_all2all(context, group_list=torch.tensor([1, 1]))
+
+
+def test_all2all_routing_requires_exchanged_indices() -> None:
+    with pytest.raises(AssertionError, match="exchanged_lora_indices"):
+        _recover_moe_lora_routing_all2all(SimpleNamespace(local_num_experts=1), group_list=torch.tensor([1]))
+
+
+def test_prepare_lora_indices_pads_inactive_slots() -> None:
+    context = SimpleNamespace(punica_wrapper=SimpleNamespace(token_lora_indices=torch.tensor([3, 1, 0, 9, 9])))
+    prepare_lora_indices(context, num_tokens=3, pad_size=2, tp_size=1, tp_rank=0)
+    assert torch.equal(context.split_lora_indices, torch.tensor([3, 1, 0, -1, -1]))
+
+
+def test_prepare_lora_indices_tp_splits_local_rank() -> None:
+    context = SimpleNamespace(punica_wrapper=SimpleNamespace(token_lora_indices=torch.arange(8)))
+    prepare_lora_indices(context, num_tokens=8, pad_size=0, tp_size=4, tp_rank=2)
+    assert torch.equal(context.split_lora_indices, torch.tensor([4, 5]))
+
+
+def test_preprocess_lora_indices_repeats_and_permutes() -> None:
+    context = SimpleNamespace(split_lora_indices=torch.tensor([0, 1]))
+    reversed_mapping = torch.tensor([2, 0, 3, 1])
+    preprocess_lora_indices(context, topk_ids=torch.zeros(2, 2), reversed_permutation_mapping=reversed_mapping)
+    assert torch.equal(context.permuted_lora_indices, torch.tensor([0, 1, 0, 1]))
+
+
+def test_preprocess_lora_indices_skips_missing_split() -> None:
+    context = SimpleNamespace()
+    preprocess_lora_indices(
+        context,
+        topk_ids=torch.zeros(2, 2, dtype=torch.long),
+        reversed_permutation_mapping=torch.arange(4),
+    )
+    assert not hasattr(context, "permuted_lora_indices")
+
+
+def test_postprocess_lora_indices_reorders_exchanged_slots() -> None:
+    context = SimpleNamespace(exchanged_lora_indices=torch.tensor([10, 20, 30, 40]))
+    postprocess_lora_indices(context, reversed_permutation_mapping=torch.tensor([2, 0, 3, 1]))
+    assert torch.equal(context.exchanged_lora_indices, torch.tensor([20, 40, 10, 30]))
+
+
+def test_postprocess_lora_indices_skips_missing_exchange() -> None:
+    context = SimpleNamespace()
+    postprocess_lora_indices(context, reversed_permutation_mapping=torch.arange(2))
+    assert not hasattr(context, "exchanged_lora_indices")
+
+
+def test_sync_lora_context_updates_available_setters() -> None:
+    comm = SimpleNamespace()
+    comm.set_lora_context = Mock()
+    quant = SimpleNamespace()
+    quant.set_lora_context = Mock()
+    extra = SimpleNamespace(moe_comm_method=object())
+    with patch("vllm_ascend.lora.fused_moe._EXTRA_CTX", extra):
+        sync_lora_context(object(), "ctx")
+    extra.moe_comm_method = comm
+    with patch("vllm_ascend.lora.fused_moe._EXTRA_CTX", extra):
+        sync_lora_context(quant, "ctx")
+    comm.set_lora_context.assert_called_once_with("ctx")
+    quant.set_lora_context.assert_called_once_with("ctx")
+
+
+def test_reset_lora_indices_drops_only_present_fields() -> None:
+    context = SimpleNamespace(split_lora_indices=1, extra=2)
+    reset_lora_indices(context)
+    assert not hasattr(context, "split_lora_indices")
+    assert context.extra == 2
+
+
+def test_ascend_fused_moe_lora_omits_shared_experts_attr_when_absent() -> None:
+    with (
+        patch("vllm_ascend.lora.fused_moe._assert_ascend_moe_lora_supported"),
+        patch("vllm_ascend.lora.fused_moe._get_lora_device", return_value=torch.device("cpu")),
+    ):
+        wrapper = AscendFusedMoEWithLoRA(_make_base_layer(is_act_and_mul=False))
+
+    assert not hasattr(wrapper, "_shared_experts")
+    assert wrapper._w13_slices == 1
+    assert wrapper.n_slices == 256 * 2
+
+
+def test_assert_warns_once_for_shared_experts() -> None:
+    with (
+        patch(
+            "vllm_ascend.lora.fused_moe.get_ascend_config",
+            return_value=SimpleNamespace(enable_fused_mc2=0),
+        ),
+        patch("vllm_ascend.lora.fused_moe.logger.warning_once") as warn,
+    ):
+        _assert_ascend_moe_lora_supported(SimpleNamespace(dynamic_eplb=False, _shared_experts=object()))
+    warn.assert_called_once()
+    assert "shared_experts" in warn.call_args.args[0]
+
+
+def test_moe_lora_apply_skips_empty_ep_rank() -> None:
+    punica_wrapper = Mock()
+    context = SimpleNamespace(punica_wrapper=punica_wrapper)
+    empty = (torch.tensor([], dtype=torch.long), torch.tensor([], dtype=torch.long))
+
+    moe_lora_apply_w13(context, gate_up_out="g", hidden_states="h", lora_routing=empty)
+    moe_lora_apply_w2(context, down_out="d", silu_out="s", lora_routing=empty)
+
+    punica_wrapper.add_lora_fused_moe.assert_not_called()
 
 
 # EP-aware AllGather MoE LoRA routing recovery: synthetic expanded_row_idx
