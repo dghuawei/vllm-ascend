@@ -1,14 +1,17 @@
-# SPDX-License-Identifier: Apache-2.0
-"""Unit tests for PunicaWrapperNPU against the fused LoRA op semantics.
-
-The kernel choice (gmm / the in-tree small-batch kernel / plain bgmv) lives
-entirely inside the opaque add_lora_dense_shrink/add_lora_dense_expand/
-add_lora_moe_shrink/add_lora_moe_expand ops, decided in C++ from tensor
-shape and the process-wide dispatch flags, so these tests assert the
-python-side call/branch structure
-(which op gets called, with what arguments) instead of asserting which
-kernel ran inside it.
-"""
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
 
 import unittest.mock as um
 from contextlib import contextmanager

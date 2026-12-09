@@ -163,6 +163,55 @@ def test_dynamic_int8_lora_injects_at_float_boundaries(comm_type, mlp_input, mon
     )
 
 
+def test_dynamic_int8_lora_reads_weights_from_layer_via_quant_method(monkeypatch) -> None:
+    monkeypatch.setenv("VLLM_ASCEND_LORA_MOE_OVERLAP", "0")
+    mlp_input = _make_input(layer=SimpleNamespace())
+    quant_method = Mock()
+    quant_method.get_mlp_weights.return_value = MoEWeights(
+        w1=[torch.ones(1, 4, 6, dtype=torch.int8)],
+        w2=[torch.ones(1, 3, 4, dtype=torch.int8)],
+        w1_scale=[torch.ones(1, 6)],
+        w2_scale=[torch.ones(1, 4, dtype=torch.bfloat16)],
+    )
+    quantized_input = torch.ones(2, 4, dtype=torch.int8)
+    input_scale = torch.ones(2)
+    gate_up_out = torch.randn(2, 6, dtype=torch.bfloat16)
+    activated = torch.randn(2, 3, dtype=torch.bfloat16)
+    quantized_activated = torch.ones(2, 3, dtype=torch.int8)
+    activated_scale = torch.ones(2)
+    down_out = torch.randn(2, 4, dtype=torch.bfloat16)
+    event = object()
+    stream = Mock(record_event=Mock(return_value=event))
+
+    with (
+        patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx,
+        patch(
+            f"{QUANT_MOE}.DeviceOperator.npu_dynamic_quant",
+            side_effect=[(quantized_input, input_scale), (quantized_activated, activated_scale)],
+        ),
+        patch(f"{QUANT_MOE}.torch_npu.npu_grouped_matmul", return_value=[gate_up_out], create=True),
+        patch(f"{QUANT_MOE}._apply_moe_activation", return_value=activated),
+        patch.object(DeviceOperator, "npu_grouped_matmul_gmm2", return_value=down_out),
+        patch("vllm_ascend.lora.fused_moe._build_combined_lora_idx_allgather", return_value=torch.tensor([0, 1])),
+        patch(f"{QUANT_MOE}.moe_lora_apply_w13") as apply_w13,
+        patch(f"{QUANT_MOE}.moe_lora_apply_w2") as apply_w2,
+        patch(f"{QUANT_MOE}.torch.npu.current_stream", return_value=stream),
+    ):
+        extra_ctx.moe_comm_type = MoECommType.ALLGATHER
+        output, output_event = quant_apply_mlp_with_moe_lora(
+            mlp_compute_input=mlp_input,
+            quant_method=quant_method,
+        )
+
+    assert output is down_out
+    assert output_event is event
+    quant_method.get_mlp_weights.assert_called_once_with(mlp_input.layer)
+    apply_w13.assert_called_once()
+    apply_w2.assert_called_once()
+    assert apply_w13.call_args.kwargs["lora_routing"] is None
+    assert apply_w2.call_args.kwargs["lora_routing"] is None
+
+
 @pytest.mark.parametrize(
     ("comm_type", "mlp_input", "message"),
     [
@@ -230,57 +279,22 @@ def test_duplicate_quant_moe_lora_registration_is_rejected() -> None:
             raise AssertionError("duplicate registration must fail before apply is stored")
 
 
-def test_dynamic_int8_lora_reads_weights_from_layer_via_quant_method(monkeypatch) -> None:
-    monkeypatch.setenv("VLLM_ASCEND_LORA_MOE_OVERLAP", "0")
-    mlp_input = _make_input(layer=SimpleNamespace())
-    quant_method = Mock()
-    quant_method.get_mlp_weights.return_value = MoEWeights(
-        w1=[torch.ones(1, 4, 6, dtype=torch.int8)],
-        w2=[torch.ones(1, 3, 4, dtype=torch.int8)],
-        w1_scale=[torch.ones(1, 6)],
-        w2_scale=[torch.ones(1, 4, dtype=torch.bfloat16)],
-    )
-    quantized_input = torch.ones(2, 4, dtype=torch.int8)
-    input_scale = torch.ones(2)
-    gate_up_out = torch.randn(2, 6, dtype=torch.bfloat16)
-    activated = torch.randn(2, 3, dtype=torch.bfloat16)
-    quantized_activated = torch.ones(2, 3, dtype=torch.int8)
-    activated_scale = torch.ones(2)
-    down_out = torch.randn(2, 4, dtype=torch.bfloat16)
-    event = object()
-    stream = Mock(record_event=Mock(return_value=event))
-
-    with (
-        patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx,
-        patch(
-            f"{QUANT_MOE}.DeviceOperator.npu_dynamic_quant",
-            side_effect=[(quantized_input, input_scale), (quantized_activated, activated_scale)],
-        ),
-        patch(f"{QUANT_MOE}.torch_npu.npu_grouped_matmul", return_value=[gate_up_out], create=True),
-        patch(f"{QUANT_MOE}._apply_moe_activation", return_value=activated),
-        patch.object(DeviceOperator, "npu_grouped_matmul_gmm2", return_value=down_out),
-        patch("vllm_ascend.lora.fused_moe._build_combined_lora_idx_allgather", return_value=routing_tensor()),
-        patch(f"{QUANT_MOE}.moe_lora_apply_w13") as apply_w13,
-        patch(f"{QUANT_MOE}.moe_lora_apply_w2") as apply_w2,
-        patch(f"{QUANT_MOE}.torch.npu.current_stream", return_value=stream),
-    ):
-        extra_ctx.moe_comm_type = MoECommType.ALLGATHER
-        output, output_event = quant_apply_mlp_with_moe_lora(
-            mlp_compute_input=mlp_input,
-            quant_method=quant_method,
+def test_validate_skips_when_backend_has_no_activation_check() -> None:
+    impl = QuantMoELoRAImpl(apply=lambda *_args, **_kwargs: None, validate_activation_input=None)
+    with patch(f"{QUANT_MOE}._get_quant_moe_lora_impl", return_value=impl):
+        validate_quant_moe_lora_activation_input(
+            quant_type=QuantType.W8A8,
+            hidden_states=torch.ones(1, 2, dtype=torch.int8),
+            dynamic_scale=torch.ones(1),
         )
 
-    assert output is down_out
-    assert output_event is event
-    quant_method.get_mlp_weights.assert_called_once_with(mlp_input.layer)
-    apply_w13.assert_called_once()
-    apply_w2.assert_called_once()
-    assert apply_w13.call_args.kwargs["lora_routing"] is None
-    assert apply_w2.call_args.kwargs["lora_routing"] is None
 
-
-def routing_tensor():
-    return torch.tensor([0, 1])
+def test_dynamic_int8_lora_requires_allgather_routing_metadata() -> None:
+    mlp_input = _make_input(expanded_row_idx=None, topk_ids=None)
+    with patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx:
+        extra_ctx.moe_comm_type = MoECommType.ALLGATHER
+        with pytest.raises(AssertionError, match="expanded_row_idx"):
+            quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
 
 
 @pytest.mark.parametrize(
@@ -315,19 +329,34 @@ def test_dynamic_int8_lora_rejects_unsupported_weight_layout(weight_overrides, m
             quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
 
 
-def test_dynamic_int8_lora_requires_allgather_routing_metadata() -> None:
-    mlp_input = _make_input(expanded_row_idx=None, topk_ids=None)
-    with patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx:
+def test_dynamic_int8_lora_applies_topk_scales_before_down_proj(monkeypatch) -> None:
+    monkeypatch.setenv("VLLM_ASCEND_LORA_MOE_OVERLAP", "0")
+    activated = torch.ones(2, 3, dtype=torch.bfloat16)
+    topk_scales = torch.tensor([[2.0], [3.0]], dtype=torch.bfloat16)
+    mlp_input = _make_input(topk_scales=topk_scales)
+    stream = Mock(record_event=Mock(return_value=object()))
+
+    with (
+        patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx,
+        patch(
+            f"{QUANT_MOE}.DeviceOperator.npu_dynamic_quant",
+            side_effect=[
+                (torch.ones(2, 4, dtype=torch.int8), torch.ones(2)),
+                (torch.ones(2, 3, dtype=torch.int8), torch.ones(2)),
+            ],
+        ),
+        patch(f"{QUANT_MOE}.torch_npu.npu_grouped_matmul", return_value=[torch.randn(2, 6)], create=True),
+        patch(f"{QUANT_MOE}._apply_moe_activation", return_value=activated),
+        patch.object(DeviceOperator, "npu_grouped_matmul_gmm2", return_value=torch.randn(2, 4)),
+        patch("vllm_ascend.lora.fused_moe._build_combined_lora_idx_allgather", return_value=torch.tensor([0, 1])),
+        patch(f"{QUANT_MOE}.moe_lora_apply_w13"),
+        patch(f"{QUANT_MOE}.moe_lora_apply_w2"),
+        patch(f"{QUANT_MOE}.torch.npu.current_stream", return_value=stream),
+    ):
         extra_ctx.moe_comm_type = MoECommType.ALLGATHER
-        with pytest.raises(AssertionError, match="expanded_row_idx"):
-            quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
+        quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
 
-
-def test_mc2_comm_type_is_unsupported() -> None:
-    with patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx:
-        extra_ctx.moe_comm_type = MoECommType.MC2
-        with pytest.raises(NotImplementedError, match="AllGather TP"):
-            quant_apply_mlp_with_moe_lora(mlp_compute_input=_make_input())
+    torch.testing.assert_close(activated, torch.tensor([[2.0, 2.0, 2.0], [3.0, 3.0, 3.0]], dtype=torch.bfloat16))
 
 
 def test_apply_moe_activation_dispatches_known_kernels() -> None:
@@ -358,44 +387,11 @@ def test_apply_moe_activation_dispatches_known_kernels() -> None:
     torch.testing.assert_close(out, torch.tensor([[2.0, 2.0, -2.0, 2.0]]))
 
 
-def test_validate_skips_when_backend_has_no_activation_check() -> None:
-    impl = QuantMoELoRAImpl(apply=lambda *_args, **_kwargs: None, validate_activation_input=None)
-    with patch(f"{QUANT_MOE}._get_quant_moe_lora_impl", return_value=impl):
-        validate_quant_moe_lora_activation_input(
-            quant_type=QuantType.W8A8,
-            hidden_states=torch.ones(1, 2, dtype=torch.int8),
-            dynamic_scale=torch.ones(1),
-        )
-
-
-def test_dynamic_int8_lora_applies_topk_scales_before_down_proj(monkeypatch) -> None:
-    monkeypatch.setenv("VLLM_ASCEND_LORA_MOE_OVERLAP", "0")
-    activated = torch.ones(2, 3, dtype=torch.bfloat16)
-    topk_scales = torch.tensor([[2.0], [3.0]], dtype=torch.bfloat16)
-    mlp_input = _make_input(topk_scales=topk_scales)
-    stream = Mock(record_event=Mock(return_value=object()))
-
-    with (
-        patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx,
-        patch(
-            f"{QUANT_MOE}.DeviceOperator.npu_dynamic_quant",
-            side_effect=[
-                (torch.ones(2, 4, dtype=torch.int8), torch.ones(2)),
-                (torch.ones(2, 3, dtype=torch.int8), torch.ones(2)),
-            ],
-        ),
-        patch(f"{QUANT_MOE}.torch_npu.npu_grouped_matmul", return_value=[torch.randn(2, 6)], create=True),
-        patch(f"{QUANT_MOE}._apply_moe_activation", return_value=activated),
-        patch.object(DeviceOperator, "npu_grouped_matmul_gmm2", return_value=torch.randn(2, 4)),
-        patch("vllm_ascend.lora.fused_moe._build_combined_lora_idx_allgather", return_value=torch.tensor([0, 1])),
-        patch(f"{QUANT_MOE}.moe_lora_apply_w13"),
-        patch(f"{QUANT_MOE}.moe_lora_apply_w2"),
-        patch(f"{QUANT_MOE}.torch.npu.current_stream", return_value=stream),
-    ):
-        extra_ctx.moe_comm_type = MoECommType.ALLGATHER
-        quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
-
-    torch.testing.assert_close(activated, torch.tensor([[2.0, 2.0, 2.0], [3.0, 3.0, 3.0]], dtype=torch.bfloat16))
+def test_mc2_comm_type_is_unsupported() -> None:
+    with patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx:
+        extra_ctx.moe_comm_type = MoECommType.MC2
+        with pytest.raises(NotImplementedError, match="AllGather TP"):
+            quant_apply_mlp_with_moe_lora(mlp_compute_input=_make_input())
 
 
 # Fused add_lora MoE path numeric tests: the fused op vs the legacy per-row
@@ -705,9 +701,6 @@ def _check(gate_up, delta, limit, tag=""):
     return act, y, scale
 
 
-# ------------------------------------------------------------------ core ---
-
-
 @pytest.mark.parametrize("width", WIDTH_SWEEP)
 @npu_only
 def test_width_sweep(width):
@@ -724,9 +717,6 @@ def test_dtypes_delta_limit(dtype, with_delta, limit):
     # without delta the kernel runs its hasDelta=0 branch (no inQueueDelta_)
     gate_up, delta = _make_inputs(16, 1024, dtype, seed=77, with_delta=with_delta)
     _check(gate_up, delta, limit, tag=f"{dtype} delta={with_delta} limit={limit}")
-
-
-# ----------------------------------------------------------------- batch ---
 
 
 @pytest.mark.parametrize("batch", BATCH_SWEEP)
@@ -746,9 +736,6 @@ def test_multi_tile_blocks(batch):
     # once; 769 does the same on 48-core parts
     gate_up, delta = _make_inputs(batch, 512, torch.bfloat16, seed=batch)
     _check(gate_up, delta, 0.0, tag=f"B={batch} multi-tile")
-
-
-# ------------------------------------------------------------ behaviors ---
 
 
 @npu_only
@@ -813,9 +800,6 @@ def test_empty_batch():
     assert scale.shape == (0,) and scale.dtype == torch.float32
 
 
-# ------------------------------------------------------------- rejections ---
-
-
 @pytest.mark.parametrize(
     "mutate, match",
     [
@@ -853,7 +837,6 @@ def test_delta_rejections(delta_fn, match):
         torch.ops._C_ascend.lora_add_swiglu_quant_fused(gate_up, delta_fn(gate_up), 0.0)
 
 
-# ------------------------------------------------- out-of-contract widths ---
 # widths not a multiple of 64 must raise at the binding, never reach the kernel.
 
 

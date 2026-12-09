@@ -240,9 +240,6 @@ def _check(x, y0, a, b, mapping, h2s, *, scale=1.0, add_inputs=True, offset=0, y
     return y
 
 
-# ---------------------------------------------------------------- shape ---
-
-
 # TILE_H branch boundary across the rank domain
 @pytest.mark.parametrize("rank", [8, 16, 32, 64])
 @pytest.mark.parametrize("h1", [4096, TILE_H_REF + 16])
@@ -296,9 +293,6 @@ def test_y_width_padding(add_inputs, y_width_extra):
     )
 
 
-# ---------------------------------------------------------------- batch ---
-
-
 # straddles the plausible AIV core counts so every grid mapping is hit
 @pytest.mark.parametrize("batch", BATCH_SWEEP)
 @npu_only
@@ -308,8 +302,6 @@ def test_batch_sweep(batch):
     x, y0, a, b, mapping = _make_case(batch, 4096, 16, h2s, slots, torch.bfloat16, seed=batch)
     _check(x, y0, a, b, mapping, h2s, tag=f"B={batch}")
 
-
-# --------------------------------------------------------------- indices ---
 
 INDEX_PATTERNS = {
     "all_same": lambda b: [3] * b,
@@ -345,9 +337,6 @@ def test_index_patterns(pattern, add_inputs):
             )
 
 
-# ------------------------------------------------------- dtype and scale ---
-
-
 @pytest.mark.parametrize("scale", [1.0, 0.7313])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @npu_only
@@ -356,9 +345,6 @@ def test_dtypes_and_scales(dtype, scale):
     h2s = (512,)
     x, y0, a, b, mapping = _make_case(16, 4096, 32, h2s, slots, dtype, seed=77)
     _check(x, y0, a, b, mapping, h2s, scale=scale, tag=f"{dtype} scale={scale}")
-
-
-# ---------------------------------------------- token-batching regressions ---
 
 
 # one batched launch must be bitwise-equal to per-token launches
@@ -387,8 +373,6 @@ def test_determinism_two_launches():
         y2 = _apply(y0.clone(), x, a, b, mapping, h2s)
         assert torch.equal(y1, y2), f"non-deterministic output, R={rank} h1={h1}"
 
-
-# ------------------------------------------------- fallback-path numerics ---
 
 # shapes the fused kernel rejects; the bgmv fallback must stay correct
 FALLBACK_CASES = {
