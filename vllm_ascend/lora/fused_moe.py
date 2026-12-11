@@ -275,6 +275,8 @@ def _build_combined_lora_idx_allgather(lora_context, expanded_row_idx, topk_ids)
     Bit-identical to _build_combined_lora_idx_allgather_torch, which is kept
     as the reference implementation for the equality tests.
     """
+    if not getattr(lora_context.punica_wrapper, "_lora_custom_ops", True):
+        return _build_combined_lora_idx_allgather_torch(lora_context, expanded_row_idx, topk_ids)
     # token->slot mapping: prefer the TP-split shard when present
     lora_indices = getattr(lora_context, "split_lora_indices", None)
     if lora_indices is None:

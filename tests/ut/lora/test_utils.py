@@ -21,13 +21,7 @@ from vllm_ascend.lora.fused_moe import (
     AscendFusedMoEWithLoRA,
     _gather_by_row_permutation,
 )
-from vllm_ascend.lora.utils import (
-    AscendColumnParallelLinearWithLoRA,
-    AscendMergedColumnParallelLinearWithLoRA,
-    AscendMergedQKVParallelLinearWithLoRA,
-    AscendRowParallelLinearWithLoRA,
-    refresh_all_lora_classes,
-)
+from vllm_ascend.lora.utils import refresh_all_lora_classes
 
 
 def test_refresh_all_lora_classes_prepends_ascend_wrappers() -> None:
@@ -38,10 +32,6 @@ def test_refresh_all_lora_classes_prepends_ascend_wrappers() -> None:
         refresh_all_lora_classes()
         classes = list(lora_utils._all_lora_classes)
         expected_prefix = [
-            AscendRowParallelLinearWithLoRA,
-            AscendColumnParallelLinearWithLoRA,
-            AscendMergedColumnParallelLinearWithLoRA,
-            AscendMergedQKVParallelLinearWithLoRA,
             AscendFusedMoEWithLoRA,
             AscendFusedMoE3DWithLoRA,
         ]

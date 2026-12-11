@@ -91,7 +91,7 @@ def _lora_overlap_eligible(lora_context, comm_type, num_tokens: int) -> str | No
     if not envs.VLLM_ASCEND_LORA_MOE_OVERLAP or comm_type != MoECommType.ALLGATHER:
         return None
     wrapper = getattr(lora_context, "punica_wrapper", None)
-    if wrapper is None:
+    if wrapper is None or not getattr(wrapper, "_lora_custom_ops", True):
         return None
     # Both applies must stay below the GMM cutoff because the delta path
     # passes per-row indices in place of the expert group list.
@@ -203,6 +203,9 @@ def _apply_moe_activation(
 
 def _fused_w13_epilogue_eligible(mlp_compute_input, lora_context, gate_up_out=None) -> bool:
     """Can lora_add_swiglu_quant_fused replace swiglu -> dynamic_quant for this batch?"""
+    wrapper = getattr(lora_context, "punica_wrapper", None)
+    if wrapper is None or not getattr(wrapper, "_lora_custom_ops", True):
+        return False
     if mlp_compute_input.topk_scales is not None:
         return False
     if gate_up_out is not None and (gate_up_out.shape[-1] // 2) % 64 != 0:

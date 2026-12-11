@@ -592,6 +592,7 @@ def test_numeric_pair_matches_reference(rows):
     torch.manual_seed(rows)
     wrapper = object.__new__(PunicaWrapperNPU)
     wrapper._no_lora_cpu = torch.tensor(False, dtype=torch.bool)
+    wrapper._lora_custom_ops = True
     from vllm_ascend.lora.lora_ops import bgmv_expand_slice, bgmv_shrink
 
     wrapper.bgmv_shrink = bgmv_shrink

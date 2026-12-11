@@ -16,6 +16,7 @@ from vllm_ascend.lora.punica_npu import (
 from vllm_ascend.lora.quant_moe import (
     QuantMoELoRAImpl,
     _apply_moe_activation,
+    _fused_w13_epilogue_eligible,
     quant_apply_mlp_with_moe_lora,
     register_quant_moe_lora_impl,
     validate_quant_moe_lora_activation_input,
@@ -394,6 +395,30 @@ def test_mc2_comm_type_is_unsupported() -> None:
             quant_apply_mlp_with_moe_lora(mlp_compute_input=_make_input())
 
 
+@pytest.mark.parametrize(
+    ("custom_ops", "expected"),
+    [
+        (True, True),
+        (False, False),
+        ("absent", True),
+    ],
+)
+def test_fused_w13_epilogue_eligibility_follows_custom_ops(custom_ops, expected) -> None:
+    """The swiglu-quant fusion must track the wrapper's fused-op support.
+
+    The "absent" case covers wrappers created before the flag existed
+    (the lookup defaults to True).
+    """
+    if custom_ops == "absent":
+        wrapper = SimpleNamespace()
+    else:
+        wrapper = SimpleNamespace(_lora_custom_ops=custom_ops)
+    lora_context = SimpleNamespace(punica_wrapper=wrapper)
+    mlp_input = SimpleNamespace(topk_scales=None, activation="silu")
+    gate_up = torch.zeros(2, 128, dtype=torch.bfloat16)
+    assert _fused_w13_epilogue_eligible(mlp_input, lora_context, gate_up) is expected
+
+
 # Fused add_lora MoE path numeric tests: the fused op vs the legacy per-row
 # bgmv loop and the einsum reference, on DS-V4-Flash-shaped w13/w2 stacks with
 # expert-dispatched rows, mixed adapters and -1 rows; rank 16 and rank 8.
@@ -407,6 +432,7 @@ def _make_wrapper():
     """Bare wrapper with just the state add_lora_fused_moe touches."""
     wrapper = object.__new__(PunicaWrapperNPU)
     wrapper._no_lora_cpu = torch.tensor(False, dtype=torch.bool)
+    wrapper._lora_custom_ops = True
     torch.ops._C_ascend.set_lora_gmm_work_threshold(1 << 62)
     torch.ops._C_ascend.set_lora_fast_kernel_enabled(True)
     from vllm_ascend.lora.lora_ops import (

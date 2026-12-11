@@ -26,6 +26,7 @@ import vllm_ascend.vllm_ascend_C  # noqa: F401  (registers torch.ops._C_ascend)
 
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.lora import lora_ops
+from vllm_ascend.lora.lora_ops import _LORA_WRAPPER_IDS, _LORA_WRAPPERS
 from vllm_ascend.lora.punica_npu import PunicaWrapperNPU, build_combined_lora_idx_allgather
 from vllm_ascend.utils import AscendDeviceType
 
@@ -38,6 +39,7 @@ def _make_wrapper(
     no_lora=False,
     device_type=AscendDeviceType.A2,
     capturing=False,
+    custom_ops=True,
 ) -> PunicaWrapperNPU:
     wrapper = object.__new__(PunicaWrapperNPU)
     wrapper.is_prefill = is_prefill
@@ -50,14 +52,14 @@ def _make_wrapper(
     wrapper.sgmv_shrink = Mock()
     wrapper.sgmv_expand = Mock()
     wrapper.sgmv_expand_slice = Mock()
-    # CPU no_lora tensor consumed by the opaque LoRA ops (see
-    # update_metadata). gmm-vs-not and fast-kernel-enabled are process-wide
-    # C++ globals now (set once via torch.ops._C_ascend.set_lora_gmm_work_threshold/
-    # set_lora_fast_kernel_enabled), not per-wrapper tensors -- tests that
-    # care which branch add_lora_fused_moe takes set the threshold directly.
+    wrapper._lora_custom_ops = custom_ops
+    wrapper._wrapper_id = next(_LORA_WRAPPER_IDS)
+    _LORA_WRAPPERS[wrapper._wrapper_id] = wrapper
+    # CPU no_lora flag consumed by the opaque LoRA ops. The gmm work
+    # threshold and fast-kernel flag are process-wide C++ globals; tests
+    # that care which dispatch branch runs set them directly.
     wrapper._no_lora_cpu = torch.tensor(no_lora, dtype=torch.bool)
-    # prefill_metadata is a read-only property computed from the fields above.
-    # PunicaWrapperBase exposes these as read-only properties.
+    # The fields below feed the read-only prefill_metadata property.
     wrapper.batch_size = 1
     wrapper.max_length = 1
     wrapper.token_nums = 1
@@ -112,36 +114,119 @@ def test_punica_init_selects_kernel_backend(device_type, max_lora_rank, expect_t
         assert wrapper.bgmv_shrink is lora_ops.bgmv_shrink
 
 
-def test_add_shrink_calls_opaque_op_once() -> None:
-    wrapper = _make_wrapper(is_prefill=False)
-    x = torch.ones(2, 8)
-    y = torch.zeros(2, 2, 4)  # [n_slices, T, rank]
-    a = (torch.ones(1, 4, 8), torch.ones(1, 4, 8))
-    with patch("torch.ops._C_ascend.add_lora_dense_shrink") as op:
-        wrapper.add_shrink(y, x, a, 0.25)
-    assert op.call_count == 1
-    # add_lora_dense_shrink(y, x, lora_a, lora_indices, seq_len, token_lora_indices, scale, no_lora)
-    assert op.call_args.args[0].shape == (2, 2, 4)
-    assert op.call_args.args[6] == 0.25
+def test_prefill_calls_sgmv_when_lora_active() -> None:
+    wrapper = _make_wrapper(is_prefill=True, no_lora=False)
+    y = torch.zeros(2, 8)
+    x = torch.ones(2, 4)
+    weights = torch.ones(2, 8, 4)
+    wrapper._apply_shrink(y, x, weights, 1.0)
+    wrapper._apply_expand(y, x, weights, 0, 8, True)
+    wrapper.sgmv_shrink.assert_called_once()
+    wrapper.sgmv_expand_slice.assert_called_once()
 
 
-def test_add_expand_calls_opaque_op_once() -> None:
-    wrapper = _make_wrapper(is_prefill=False)
-    y = torch.zeros(2, 12)
-    x = torch.zeros(2, 2, 4)  # shrink buffer, [n_slices, T, rank]
-    b = (torch.ones(1, 4, 4), torch.ones(1, 8, 4))
-    with patch("torch.ops._C_ascend.add_lora_dense_expand") as op:
-        wrapper.add_expand(y, x, b, (4, 8), offset_start=0, add_inputs=True)
-    assert op.call_count == 1
-    assert op.call_args.args[6] == [4, 8]
-    assert op.call_args.args[7] == 0
-
-
-def test_add_lora_embedding_skips_when_no_lora() -> None:
+def test_prefill_shrink_and_expand_skip_when_no_lora() -> None:
     wrapper = _make_wrapper(is_prefill=True, no_lora=True)
-    wrapper.add_lora_embedding(torch.zeros(2, 8), torch.ones(2, 8, dtype=torch.float16), torch.ones(2, 8, 8))
+    y = torch.zeros(2, 8)
+    x = torch.ones(2, 4)
+    weights = torch.ones(2, 8, 4)
+    wrapper._apply_shrink(y, x, weights, 1.0)
+    wrapper._apply_expand(y, x, weights, 0, 8, True)
+    wrapper.sgmv_shrink.assert_not_called()
+    wrapper.sgmv_expand_slice.assert_not_called()
+
+
+def test_decode_always_invokes_bgmv() -> None:
+    wrapper = _make_wrapper(is_prefill=False, no_lora=True)
+    y = torch.zeros(2, 8)
+    x = torch.ones(2, 4)
+    weights = torch.ones(2, 8, 4)
+    wrapper._apply_shrink(y, x, weights, 0.5)
+    wrapper._apply_expand(y, x, weights, 2, 4, False)
+    wrapper.bgmv_shrink.assert_called_once()
+    wrapper.bgmv_expand_slice.assert_called_once()
+    assert torch.equal(wrapper.bgmv_shrink.call_args.args[3], torch.tensor([0, 1]))
+
+
+@pytest.mark.parametrize(
+    ("is_prefill", "capturing", "device_type", "expected"),
+    [
+        (False, True, AscendDeviceType._310P, False),
+        (False, False, AscendDeviceType._310P, False),
+        (True, True, AscendDeviceType._310P, False),
+        (True, False, AscendDeviceType._310P, True),
+        (True, True, AscendDeviceType.A2, True),
+        (True, False, AscendDeviceType.A2, True),
+    ],
+)
+def test_use_sgmv_selects_kernel_by_phase_device_and_capture(is_prefill, capturing, device_type, expected) -> None:
+    wrapper = _make_wrapper(is_prefill=is_prefill, device_type=device_type, capturing=capturing)
+    assert wrapper._use_sgmv() is expected
+
+
+def test_prefill_falls_back_to_bgmv_during_graph_capture_on_310p() -> None:
+    wrapper = _make_wrapper(is_prefill=True, device_type=AscendDeviceType._310P, capturing=True)
+    y = torch.zeros(2, 8)
+    x = torch.ones(2, 4)
+    weights = torch.ones(2, 8, 4)
+    wrapper._apply_shrink(y, x, weights, 1.0)
+    wrapper._apply_expand(y, x, weights, 0, 8, True)
+    wrapper.sgmv_shrink.assert_not_called()
+    wrapper.sgmv_expand_slice.assert_not_called()
+    wrapper.bgmv_shrink.assert_called_once()
+    wrapper.bgmv_expand_slice.assert_called_once()
+    assert torch.equal(wrapper.bgmv_shrink.call_args.args[3], torch.tensor([0, 1]))
+
+
+def test_prefill_keeps_sgmv_when_eager_on_310p() -> None:
+    wrapper = _make_wrapper(is_prefill=True, device_type=AscendDeviceType._310P, capturing=False)
+    y = torch.zeros(2, 8)
+    x = torch.ones(2, 4)
+    weights = torch.ones(2, 8, 4)
+    wrapper._apply_shrink(y, x, weights, 1.0)
+    wrapper._apply_expand(y, x, weights, 0, 8, True)
+    wrapper.sgmv_shrink.assert_called_once()
+    wrapper.sgmv_expand_slice.assert_called_once()
+    wrapper.bgmv_shrink.assert_not_called()
+    wrapper.bgmv_expand_slice.assert_not_called()
+
+
+def test_add_lora_embedding_falls_back_to_bgmv_during_graph_capture_on_310p() -> None:
+    wrapper = _make_wrapper(is_prefill=True, device_type=AscendDeviceType._310P, capturing=True)
+    wrapper.add_lora_embedding(torch.zeros(2, 8), torch.ones(2, 8), torch.ones(2, 8, 8))
     wrapper.sgmv_expand.assert_not_called()
-    wrapper.bgmv_expand.assert_not_called()
+    wrapper.bgmv_expand.assert_called_once()
+
+
+def test_in_graph_mode_reflects_stream_capture_state() -> None:
+    wrapper = _make_wrapper()
+    with patch.object(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: True), create=True):
+        assert PunicaWrapperNPU._in_graph_mode(wrapper) is True
+    with patch.object(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), create=True):
+        assert PunicaWrapperNPU._in_graph_mode(wrapper) is False
+
+
+def test_in_graph_mode_returns_false_when_stream_query_unavailable() -> None:
+    wrapper = _make_wrapper()
+    broken_query = Mock(side_effect=RuntimeError("stream query unsupported"))
+    with patch.object(torch, "npu", SimpleNamespace(is_current_stream_capturing=broken_query), create=True):
+        assert PunicaWrapperNPU._in_graph_mode(wrapper) is False
+
+
+def test_add_shrink_and_expand_walk_slices_with_offsets() -> None:
+    wrapper = _make_wrapper(is_prefill=False)
+    wrapper._apply_shrink = Mock()
+    wrapper._apply_expand = Mock()
+    x = torch.ones(2, 8)
+    y = torch.zeros(2, 12)
+    a = (torch.ones(1, 4, 8), torch.ones(1, 4, 8))
+    b = (torch.ones(1, 4, 4), torch.ones(1, 8, 4))
+    wrapper.add_shrink((torch.zeros(2, 4), torch.zeros(2, 4)), x, a, 0.25)
+    wrapper.add_expand(y, (torch.ones(2, 4), torch.ones(2, 4)), b, (4, 8), offset_start=0)
+    assert wrapper._apply_shrink.call_count == 2
+    assert wrapper._apply_expand.call_args_list[0].args[3] == 0
+    assert wrapper._apply_expand.call_args_list[1].args[3] == 4
+    assert wrapper._apply_expand.call_args_list[1].args[4] == 8
 
 
 def test_add_lora_embedding_casts_input_to_fp32() -> None:
@@ -161,6 +246,108 @@ def test_add_lora_embedding_prefill_uses_sgmv_expand() -> None:
     wrapper.bgmv_expand.assert_not_called()
 
 
+def test_lora_linear_kernel_allocates_fp32_buffer_when_missing() -> None:
+    wrapper = _make_wrapper(custom_ops=False)
+    wrapper._lora_shrink_buffers = {}
+    wrapper._max_num_batched_tokens = 8
+    wrapper.add_shrink = Mock()
+    wrapper.add_expand = Mock()
+    x = torch.ones(3, 8)
+    y = torch.zeros(3, 16)
+    a = (torch.ones(2, 4, 8),)
+    b = (torch.ones(2, 16, 4),)
+    wrapper._lora_linear_kernel(y, x, a, b, 1.0, (16,))
+    buffer = wrapper.add_shrink.call_args.args[0]
+    assert len(buffer) == 1
+    assert buffer[0].shape == (3, 4)
+    assert buffer[0].dtype == torch.float32
+    wrapper.add_expand.assert_called_once()
+
+
+def test_add_lora_fused_moe_builds_graph_safe_combined_index() -> None:
+    wrapper = _make_wrapper(custom_ops=False)
+    max_loras, num_experts, rank, in_f, out_f = 2, 4, 8, 16, 32
+    a = torch.ones(max_loras, num_experts, rank, in_f)
+    b = torch.ones(max_loras, num_experts, out_f, rank)
+    x = torch.ones(3, in_f)
+    y = torch.zeros(3, out_f)
+    mapping = torch.tensor([0, -1, 1])
+    expert_ids = torch.tensor([1, 2, 3])
+    adapter_enabled = torch.tensor([1, 1])
+    wrapper.add_lora_fused_moe(
+        y,
+        x,
+        (a,),
+        (b,),
+        expert_ids=expert_ids,
+        adapter_enabled=adapter_enabled,
+        token_lora_mapping=mapping,
+        offset=5,
+    )
+    combined = wrapper.bgmv_shrink.call_args.args[3]
+    assert torch.equal(combined, torch.tensor([1, -1, 7]))
+    assert wrapper.bgmv_expand_slice.call_args.args[4:6] == (5, 32)
+    assert wrapper.bgmv_expand_slice.call_args.kwargs["add_inputs"] is True
+
+
+def test_add_lora_fused_moe_masks_disabled_adapter_rows() -> None:
+    wrapper = _make_wrapper(custom_ops=False)
+    a = torch.ones(2, 4, 2, 8)
+    b = torch.ones(2, 4, 8, 2)
+    wrapper.add_lora_fused_moe(
+        torch.zeros(2, 8),
+        torch.ones(2, 8),
+        (a,),
+        (b,),
+        expert_ids=torch.tensor([1, 2]),
+        adapter_enabled=torch.tensor([0, 1]),
+        token_lora_mapping=torch.tensor([0, 1]),
+    )
+    combined = wrapper.bgmv_shrink.call_args.args[3]
+    assert torch.equal(combined, torch.tensor([-1, 6]))
+
+
+def test_add_lora_logits_uses_sampler_indices() -> None:
+    wrapper = _make_wrapper()
+    y = torch.zeros(2, 8)
+    x = torch.ones(2, 4)
+    a = torch.ones(3, 4, 4)
+    b = torch.ones(3, 8, 4)
+    wrapper.add_lora_logits(y, x, a, b, 0.5)
+    assert torch.equal(wrapper.bgmv_shrink.call_args.args[3], torch.tensor([1, 0]))
+    wrapper.bgmv_expand.assert_called_once()
+
+
+def test_add_lora_embedding_skips_when_no_lora() -> None:
+    wrapper = _make_wrapper(is_prefill=True, no_lora=True)
+    wrapper.add_lora_embedding(torch.zeros(2, 8), torch.ones(2, 8, dtype=torch.float16), torch.ones(2, 8, 8))
+    wrapper.sgmv_expand.assert_not_called()
+    wrapper.bgmv_expand.assert_not_called()
+
+
+def test_add_lora_calls_fused_dense_ops_once() -> None:
+    wrapper = _make_wrapper(is_prefill=False)
+    y = torch.zeros(2, 12)
+    x = torch.ones(2, 8)
+    a = (torch.ones(1, 4, 8), torch.ones(1, 4, 8))
+    b = (torch.ones(1, 4, 4), torch.ones(1, 8, 4))
+    with (
+        patch("torch.ops._C_ascend.add_lora_dense_shrink") as shrink,
+        patch("torch.ops._C_ascend.add_lora_dense_expand") as expand,
+    ):
+        wrapper.add_lora(y, x, a, b, 0.25, (4, 8))
+    shrink.assert_called_once()
+    expand.assert_called_once()
+    # add_lora_dense_shrink(buf, x, lora_a, lora_indices, seq_len, token_lora_indices, scale, no_lora)
+    assert shrink.call_args.args[0].shape == (2, 2, 4)
+    assert shrink.call_args.args[0].dtype == torch.float32
+    assert shrink.call_args.args[6] == 0.25
+    # add_lora_dense_expand(y, buf, lora_b, lora_indices, seq_len,
+    # token_lora_indices, slices, offset, add_inputs, no_lora)
+    assert expand.call_args.args[6] == [4, 8]
+    assert expand.call_args.args[7] == 0
+
+
 def test_add_lora_linear_calls_shrink_and_expand() -> None:
     wrapper = _make_wrapper(is_prefill=False)
     y = torch.zeros(2, 8)
@@ -177,28 +364,26 @@ def test_add_lora_linear_calls_shrink_and_expand() -> None:
 
 
 def test_add_lora_linear_allocates_fp32_buffer_via_add_lora() -> None:
-    # add_lora_linear always routes through add_lora now (no separate
-    # single-adapter kernel) -- assert the fp32 shrink buffer it allocates
-    # matches the shapes add_shrink/add_expand expect.
+    """The fused route hands add_lora_dense_shrink an fp32 buffer of
+    [n_slices, T, rank]."""
     wrapper = _make_wrapper()
-    wrapper.add_shrink = Mock()
-    wrapper.add_expand = Mock()
     x = torch.ones(3, 8)
     y = torch.zeros(3, 16)
     a = (torch.ones(2, 4, 8),)
     b = (torch.ones(2, 16, 4),)
-    wrapper.add_lora_linear(y, x, a, b, 1.0, (16,))
-    buffer = wrapper.add_shrink.call_args.args[0]
+    with (
+        patch("torch.ops._C_ascend.add_lora_dense_shrink") as shrink,
+        patch("torch.ops._C_ascend.add_lora_dense_expand"),
+    ):
+        wrapper.add_lora_linear(y, x, a, b, 1.0, (16,))
+    buffer = shrink.call_args.args[0]
     assert buffer.shape == (1, 3, 4)
     assert buffer.dtype == torch.float32
-    wrapper.add_expand.assert_called_once()
 
 
 def test_add_lora_fused_moe_requires_group_list() -> None:
-    # The old branch-1 auto-substitution (combined_idx standing in for
-    # group_list when the call looked like a small, non-fully-sharded batch)
-    # is gone -- the caller must now say explicitly whether it has a real
-    # group_list or is deliberately reusing combined_idx as one.
+    """group_list is mandatory: pass the real per-expert grouping, or
+    combined_idx again once the gmm cutoff is confirmed unreachable."""
     wrapper = _make_wrapper()
     a = torch.ones(2, 4, 2, 8)
     b = torch.ones(2, 4, 8, 2)
@@ -243,17 +428,6 @@ def test_add_lora_fused_moe_decode_routes_to_fused_add_lora_op() -> None:
     wrapper.bgmv_shrink.assert_not_called()
 
 
-def test_add_lora_logits_uses_sampler_indices() -> None:
-    wrapper = _make_wrapper(is_prefill=False)
-    y = torch.zeros(2, 8)
-    x = torch.ones(2, 16)
-    a = torch.ones(2, 4, 16)
-    b = torch.ones(2, 8, 4)
-    wrapper.add_lora_logits(y, x, a, b, scale=1.0)
-    passed_indices = wrapper.bgmv_shrink.call_args.args[3]
-    assert torch.equal(passed_indices, torch.tensor([1, 0]))
-
-
 # Fully-sharded two-op MoE LoRA path: add_lora_fused_moe(fully_sharded=True)
 # routes shrink -> cross-rank collective (w13: all_gather, w2: all_reduce,
 # both mocked analytically) -> expand, checked against an unsharded fp32
@@ -269,6 +443,7 @@ def _make_fs_wrapper(gmm: bool, num_tokens: int) -> PunicaWrapperNPU:
     requested dispatch side; the fast kernel stays disabled throughout."""
     wrapper = object.__new__(PunicaWrapperNPU)
     wrapper._no_lora_cpu = torch.tensor(False, dtype=torch.bool)
+    wrapper._lora_custom_ops = True
     torch.ops._C_ascend.set_lora_gmm_work_threshold(0 if gmm else (1 << 62))
     # This file tests the gmm/bgmv split specifically; keep the in-tree
     # fast kernel out of the picture entirely.
@@ -415,7 +590,7 @@ def test_w2_two_op(gmm: bool) -> None:
     xs = [(torch.randn(T, I_LOC, device=DEV) * 0.3).bfloat16() for _ in range(TP)]
     x = xs[0]
     y = (torch.randn(T, H_LOC, device=DEV) * 0.2).bfloat16()
-    partials = [_shrink_ref(xs[r], a, slots, experts, "flat" if gmm else "stacked") for r in range(1, TP)]
+    partials = [_shrink_ref(xr, a, slots, experts, "flat" if gmm else "stacked") for xr in xs[1:]]
 
     def fake_gather(v, dim=-1):
         raise AssertionError("w2 must all_reduce, not all_gather")
@@ -604,4 +779,136 @@ def test_phase_split_matches_full(gmm: bool, w13: bool) -> None:
     assert torch.equal(y_full, y_phased), (
         f"phase split differs from full ({'w13' if w13 else 'w2'}-{'gmm' if gmm else 'bgmv'})"
     )
-    print(f"phase-split {'w13' if w13 else 'w2'}-{'gmm' if gmm else 'bgmv'}: bitwise equal")
+
+
+# Fused-kernel vs torch-native fallback parity: the fallback routes
+# (_lora_custom_ops=False, the 310P binding) must produce the same LoRA
+# delta as the fused Ascend kernels on the same inputs.
+
+
+def _make_parity_wrapper(
+    custom_ops: bool, token_lora_indices: torch.Tensor, seq_lengths: list[int]
+) -> PunicaWrapperNPU:
+    """Wrapper with consistent metadata and real op bindings for numeric
+    fused-vs-fallback comparison."""
+    wrapper = object.__new__(PunicaWrapperNPU)
+    wrapper._lora_custom_ops = custom_ops
+    wrapper._wrapper_id = next(_LORA_WRAPPER_IDS)
+    _LORA_WRAPPERS[wrapper._wrapper_id] = wrapper
+    wrapper._no_lora_cpu = torch.tensor(False, dtype=torch.bool)
+    wrapper.no_lora = False
+    wrapper.is_prefill = True
+    wrapper.ascend_device_type = AscendDeviceType.A2
+    wrapper._in_graph_mode = Mock(return_value=False)
+    wrapper._lora_shrink_buffers = {}
+    wrapper._max_num_batched_tokens = max(1, sum(seq_lengths))
+    wrapper._token_lora_indices = token_lora_indices
+    seq_starts = torch.tensor([0, *torch.tensor(seq_lengths).cumsum(0)[:-1].tolist()], device=DEV)
+    wrapper._seq_start_locs = seq_starts
+    wrapper._seq_lengths = torch.tensor(seq_lengths, device=DEV)
+    wrapper._lora_indices_per_batch = torch.tensor(
+        [token_lora_indices[s].item() for s in seq_starts.tolist()], device=DEV
+    )
+    wrapper.batch_size = len(seq_lengths)
+    wrapper.max_length = max(seq_lengths)
+    wrapper.token_nums = int(sum(seq_lengths))
+    wrapper.indices_len = [wrapper.token_nums, wrapper.token_nums]
+    if not custom_ops:
+        from vllm.lora.ops.torch_ops import (
+            bgmv_expand,
+            bgmv_expand_slice,
+            bgmv_shrink,
+            sgmv_expand,
+            sgmv_expand_slice,
+            sgmv_shrink,
+        )
+
+        wrapper.bgmv_expand = bgmv_expand
+        wrapper.bgmv_expand_slice = bgmv_expand_slice
+        wrapper.bgmv_shrink = bgmv_shrink
+        wrapper.sgmv_expand = sgmv_expand
+        wrapper.sgmv_expand_slice = sgmv_expand_slice
+        wrapper.sgmv_shrink = sgmv_shrink
+    return wrapper
+
+
+def _run_fused_and_fallback(apply, token_lora_indices, seq_lengths, y0):
+    """Apply the same LoRA delta through the fused kernels and the
+    torch-native fallback, returning both outputs."""
+    torch.ops._C_ascend.set_lora_gmm_work_threshold(1 << 62)
+    torch.ops._C_ascend.set_lora_fast_kernel_enabled(False)
+    outputs = []
+    for custom_ops in (True, False):
+        wrapper = _make_parity_wrapper(custom_ops, token_lora_indices, seq_lengths)
+        y = y0.clone()
+        apply(wrapper, y)
+        outputs.append(y)
+    return outputs
+
+
+def _assert_close_to(actual, ref, tol=3e-2):
+    err = (actual.float() - ref).abs().max().item()
+    assert err < tol, err
+
+
+def test_add_lora_linear_fallback_matches_fused() -> None:
+    """The torch-native sgmv route must match the fused dense kernels."""
+    torch.manual_seed(41)
+    T, IN, R = 8, 128, 8
+    SLICES = (16, 32)
+    seq_lengths = [4, 4]
+    slots = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], device=DEV)
+    x = (torch.randn(T, IN, device=DEV) * 0.3).bfloat16()
+    a = tuple((torch.randn(2, R, IN, device=DEV) * 0.05).bfloat16() for _ in SLICES)
+    b = tuple((torch.randn(2, s, R, device=DEV) * 0.05).bfloat16() for s in SLICES)
+    y0 = (torch.randn(T, sum(SLICES), device=DEV) * 0.2).bfloat16()
+
+    y_fused, y_fb = _run_fused_and_fallback(
+        lambda w, y: w.add_lora_linear(y, x, a, b, 0.5, SLICES),
+        slots,
+        seq_lengths,
+        y0,
+    )
+
+    # fp32 einsum reference: y += (x @ A_s[slot]) @ B_s[slot]^T * scale
+    ref = y0.float().clone()
+    col = 0
+    for s, out_w in enumerate(SLICES):
+        z = torch.einsum("ti,tri->tr", x.float(), a[s][slots].float()) * 0.5
+        d = torch.einsum("tr,tro->to", z, b[s][slots].float().transpose(1, 2))
+        ref[:, col : col + out_w] += d
+        col += out_w
+
+    _assert_close_to(y_fused, ref)
+    _assert_close_to(y_fb, ref)
+    _assert_close_to(y_fused, y_fb.float())
+
+
+def test_add_lora_fused_moe_fallback_matches_fused() -> None:
+    """The per-row bgmv fallback must match the fused MoE kernels."""
+    torch.manual_seed(43)
+    T, E, L, R, IN, OUT = 32, 4, 2, 8, 128, 64
+    x = (torch.randn(T, IN, device=DEV) * 0.3).bfloat16()
+    a = ((torch.randn(L, E, R, IN, device=DEV) * 0.05).bfloat16(),)
+    b = ((torch.randn(L, E, OUT, R, device=DEV) * 0.05).bfloat16(),)
+    mapping = torch.randint(-1, L, (T,), device=DEV, dtype=torch.long)
+    enabled = torch.ones(L + 1, device=DEV, dtype=torch.int32)
+    eids = torch.randint(0, E, (T,), device=DEV, dtype=torch.long)
+    combined = build_combined_lora_idx_allgather(mapping, eids, enabled, E)
+    y0 = (torch.randn(T, OUT, device=DEV) * 0.2).bfloat16()
+
+    def apply(w, y):
+        w.add_lora_fused_moe(y, x, a, b, adapter_enabled=enabled, combined_idx=combined, group_list=combined)
+
+    y_fused, y_fb = _run_fused_and_fallback(apply, mapping.clamp(min=0), [T], y0)
+
+    active = mapping >= 0
+    idx = mapping.clamp(min=0)
+    z = torch.einsum("th,trh->tr", x.float(), a[0][idx, eids].float())
+    d = torch.einsum("tr,tjr->tj", z, b[0][idx, eids].float())
+    ref = y0.float().clone()
+    ref[active] += d[active]
+
+    _assert_close_to(y_fused, ref)
+    _assert_close_to(y_fb, ref)
+    _assert_close_to(y_fused, y_fb.float())

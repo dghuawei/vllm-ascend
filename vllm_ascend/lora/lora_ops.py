@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import itertools
+
 import torch
 
 
@@ -120,3 +122,33 @@ def sgmv_expand_slice(
     return torch.ops._C_ascend.sgmv_expand(
         inputs, lora_b_weights, lora_indices_tensor, seq_len_tensor, output_tensor, slice_offset, slice_size
     )
+
+
+_LORA_WRAPPERS: dict = {}  # wrapper_id: int -> wrapper: PunicaWrapperNPU
+_LORA_WRAPPER_IDS = itertools.count()
+
+
+@torch.library.custom_op("_vllm_ascend_lora::lora_linear", mutates_args={"y"})
+def lora_linear(
+    wrapper_id: int,
+    y: torch.Tensor,
+    x: torch.Tensor,
+    lora_a_stacked: list[torch.Tensor],
+    lora_b_stacked: list[torch.Tensor],
+    scale: float,
+    output_slices: list[int],
+) -> None:
+    _LORA_WRAPPERS[wrapper_id]._lora_linear_kernel(y, x, lora_a_stacked, lora_b_stacked, scale, output_slices)
+
+
+@lora_linear.register_fake
+def _lora_linear_fake(
+    wrapper_id,
+    y,
+    x,
+    lora_a_stacked,
+    lora_b_stacked,
+    scale,
+    output_slices,
+) -> None:
+    pass
