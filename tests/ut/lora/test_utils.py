@@ -13,16 +13,15 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
+import torch
 import vllm.lora.utils as lora_utils
 
-from vllm_ascend.lora.fused_moe import AscendFusedMoE3DWithLoRA, AscendFusedMoEWithLoRA
-from vllm_ascend.lora.utils import (
-    AscendColumnParallelLinearWithLoRA,
-    AscendMergedColumnParallelLinearWithLoRA,
-    AscendMergedQKVParallelLinearWithLoRA,
-    AscendRowParallelLinearWithLoRA,
-    refresh_all_lora_classes,
+from vllm_ascend.lora.fused_moe import (
+    AscendFusedMoE3DWithLoRA,
+    AscendFusedMoEWithLoRA,
+    _gather_by_row_permutation,
 )
+from vllm_ascend.lora.utils import refresh_all_lora_classes
 
 
 def test_refresh_all_lora_classes_prepends_ascend_wrappers() -> None:
@@ -33,10 +32,6 @@ def test_refresh_all_lora_classes_prepends_ascend_wrappers() -> None:
         refresh_all_lora_classes()
         classes = list(lora_utils._all_lora_classes)
         expected_prefix = [
-            AscendRowParallelLinearWithLoRA,
-            AscendColumnParallelLinearWithLoRA,
-            AscendMergedColumnParallelLinearWithLoRA,
-            AscendMergedQKVParallelLinearWithLoRA,
             AscendFusedMoEWithLoRA,
             AscendFusedMoE3DWithLoRA,
         ]
@@ -47,3 +42,23 @@ def test_refresh_all_lora_classes_prepends_ascend_wrappers() -> None:
         assert AscendFusedMoE3DWithLoRA.__name__ == "FusedMoE3DWithLoRA"
     finally:
         lora_utils._all_lora_classes = original
+
+
+# Scatter-based permutation gather on the AlltoAll MoE LoRA path
+# (replaces the int64 argsort that falls back to AiCpu).
+
+
+def test_gather_by_row_permutation_matches_argsort():
+    """The scatter-based permutation gather must equal values[argsort(m)]."""
+    for seed in range(6):
+        g = torch.Generator().manual_seed(seed)
+        n = torch.randint(8, 200, (1,), generator=g).item()
+        values = torch.randint(-1, 3, (n,), generator=g)
+        perm = torch.randperm(n, generator=g)
+        # full permutation
+        out = _gather_by_row_permutation(values, perm)
+        assert out.shape == (n,)
+        assert torch.equal(out, values[torch.argsort(perm)])
+        # -1 entries sort first, exactly like plain argsort
+        perm[-3:] = -1
+        assert torch.equal(_gather_by_row_permutation(values, perm), values[torch.argsort(perm)])

@@ -7,7 +7,7 @@ from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock, call
+from unittest.mock import Mock
 
 
 class TestQuantMoELoRAEmptyOverlap(unittest.TestCase):
@@ -56,10 +56,13 @@ class TestQuantMoELoRAEmptyOverlap(unittest.TestCase):
 
                 output, output_event = namespace["_apply_dynamic_int8_moe_lora"](mlp_input, quant_method)
 
+                # Empty-rank contract: return the input with no milestone
+                # event (the caller skips the wait) and touch no streams or
+                # device ops -- only the surrounding collectives run.
                 self.assertIs(output, hidden_states)
-                self.assertIs(output_event, event)
-                current_stream.assert_called_once_with()
-                self.assertEqual(stream.mock_calls, [call.record_event()])
+                self.assertIsNone(output_event)
+                current_stream.assert_not_called()
+                self.assertEqual(stream.mock_calls, [])
                 self.assertEqual(device_operator.mock_calls, [])
                 self.assertEqual(torch_npu.mock_calls, [])
                 self.assertEqual(quant_method.mock_calls, [])
