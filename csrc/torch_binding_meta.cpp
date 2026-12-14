@@ -59,6 +59,54 @@ at::Tensor sgmv_expand_meta(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_
     return y_out;
 }
 
+void add_lora_dense_shrink_meta(at::Tensor y, at::Tensor x, std::vector<at::Tensor> lora_a,
+                                at::Tensor lora_indices, at::Tensor seq_len,
+                                at::Tensor token_lora_indices, double scale,
+                                at::Tensor no_lora, int64_t group_list_type = 1) {}
+
+void add_lora_dense_expand_meta(at::Tensor out, at::Tensor y, std::vector<at::Tensor> lora_b,
+                                at::Tensor lora_indices, at::Tensor seq_len,
+                                at::Tensor token_lora_indices, std::vector<int64_t> output_slices,
+                                int64_t offset_start, bool add_inputs,
+                                at::Tensor no_lora, int64_t group_list_type = 1) {}
+
+std::tuple<std::vector<at::Tensor>, bool> add_lora_moe_shrink_meta(
+    at::Tensor x, std::vector<at::Tensor> lora_a, at::Tensor combined_idx, at::Tensor group_list,
+    double scale, at::Tensor no_lora, bool fully_sharded, int64_t group_list_type = 1)
+{
+    return {std::vector<at::Tensor>{}, false};
+}
+
+void add_lora_moe_expand_meta(at::Tensor y, std::vector<at::Tensor> buffers,
+                              std::vector<at::Tensor> lora_b, at::Tensor combined_idx,
+                              at::Tensor group_list, std::vector<int64_t> output_slices,
+                              int64_t offset_start, bool add_inputs, bool used_gmm,
+                              at::Tensor no_lora, int64_t group_list_type = 1) {}
+
+void set_lora_gmm_work_threshold_meta(int64_t threshold) {}
+
+void set_lora_fast_kernel_enabled_meta(bool enabled) {}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> lora_add_swiglu_quant_fused_meta(
+    const at::Tensor &gate_up, const c10::optional<at::Tensor> &delta, double swiglu_limit = 0.0)
+{
+    // sym-safe: dynamo traces a dynamic token count through here
+    auto batch = gate_up.sym_size(0);
+    auto width = gate_up.sym_size(1) / 2;
+    return {at::empty_symint({batch, width}, gate_up.options()),
+            at::empty_symint({batch, width}, gate_up.options().dtype(at::kChar)),
+            at::empty_symint({batch}, gate_up.options().dtype(at::kFloat))};
+}
+
+at::Tensor build_combined_lora_idx_allgather_meta(at::Tensor dest, at::Tensor topk_ids,
+                                        at::Tensor lora_indices, at::Tensor adapter_enabled,
+                                        int64_t first_expert_idx, int64_t num_experts,
+                                        int64_t top_k)
+{
+    // sym-safe numel: dynamo traces dynamic shapes through here
+    return at::empty_symint({dest.sym_numel()}, dest.options().dtype(at::kLong));
+}
+
 std::tuple<at::Tensor &, at::Tensor &, at::Tensor &, at::Tensor &, at::Tensor &> mla_preprocess(
     const at::Tensor &hiddenState,
     const at::Tensor &wdqkv,
@@ -1881,6 +1929,15 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
     // Sgmv expand
     ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
+    // Fused LoRA apply (gmm prefill / bgmv decode)
+    ops.impl("add_lora_dense_shrink", &vllm_ascend::meta::add_lora_dense_shrink_meta);
+    ops.impl("add_lora_dense_expand", &vllm_ascend::meta::add_lora_dense_expand_meta);
+    ops.impl("add_lora_moe_shrink", &vllm_ascend::meta::add_lora_moe_shrink_meta);
+    ops.impl("add_lora_moe_expand", &vllm_ascend::meta::add_lora_moe_expand_meta);
+    ops.impl("set_lora_gmm_work_threshold", &vllm_ascend::meta::set_lora_gmm_work_threshold_meta);
+    ops.impl("set_lora_fast_kernel_enabled", &vllm_ascend::meta::set_lora_fast_kernel_enabled_meta);
+    ops.impl("lora_add_swiglu_quant_fused", &vllm_ascend::meta::lora_add_swiglu_quant_fused_meta);
+    ops.impl("build_combined_lora_idx_allgather", &vllm_ascend::meta::build_combined_lora_idx_allgather_meta);
     // MLA preprocess
     ops.impl("mla_preprocess", &vllm_ascend::meta::mla_preprocess);
 #endif

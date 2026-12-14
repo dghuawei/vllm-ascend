@@ -92,6 +92,18 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Whether dense-layer LoRA applies route through the fused add_lora op
+    # (csrc/kernels/add_lora_fused.cpp): one opaque op per add_shrink/
+    # add_expand that branches in C++ on the total apply work (tokens x
+    # width x rank) against the gmm work threshold (small work -> in-tree
+    # fused kernel; large work -> gmm; ineligible shapes -> bgmv fallback).
+    # Valid values: 1 (default, fused op enabled) or 0 (forces the gmm/bgmv
+    # path).
+    "VLLM_ASCEND_ENABLE_ADD_LORA_KERNEL": lambda: _bool_env("VLLM_ASCEND_ENABLE_ADD_LORA_KERNEL", True),
+    # Whether to overlap the quantized MoE LoRA applies (W13/W2) with the
+    # base grouped matmuls on an auxiliary NPU stream (AllGather + decode).
+    # Valid values: 1 (default, overlap) or 0 (sequential applies).
+    "VLLM_ASCEND_LORA_MOE_OVERLAP": lambda: _bool_env("VLLM_ASCEND_LORA_MOE_OVERLAP", True),
 }
 
 # end-env-vars-definition
