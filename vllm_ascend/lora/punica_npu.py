@@ -431,7 +431,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             lora_bias_stacked (Optional[Tuple[torch.Tensor, ...]]): lora's bias.
             scale (float): Scaling factor.
             output_slices (Tuple[int, ...]): Every slice's size.
-            buffer (Optional[Tuple[torch.Tensor, ...]): Defaults to None.
+            buffer (Optional[Tuple[torch.Tensor, ...]]): Defaults to None.
         """
 
         if self.no_lora:
