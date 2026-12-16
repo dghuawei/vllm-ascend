@@ -698,7 +698,6 @@ at::Tensor sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indic
     cmd.Run();
     return y_out;
 }
-#endif
 
 // ---------------------------------------------------------------------------
 // Fused LoRA apply: one opaque op per add_shrink/add_expand that branches on token_num. 
@@ -1488,6 +1487,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> lora_add_swiglu_quant_fused(
     return {act, y, scale};
 }
 
+#endif
 at::Tensor npu_sign_bits_pack(const at::Tensor& input,
                                    const int64_t size) {
     int64_t ySize = (input.size(0) + 7) / 8;
