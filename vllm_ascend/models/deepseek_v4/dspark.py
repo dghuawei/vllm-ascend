@@ -425,6 +425,34 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
         orig_to_new_substr={".gate.bias": ".gate.e_score_correction_bias"}
     )
 
+    # DSpark-specific weight-name mapper, consumed ONLY by the quant-config
+    # path (model_loader -> AscendModelSlimConfig.apply_vllm_mapper) to
+    # resolve the drafter's w8a8 quant_description keys. It shares the
+    # substr/suffix mappings with the main model's mapper but does NOT
+    # prepend "model." -- the drafter's MTP layers use checkpoint names like
+    # "mtp.0.attn.wq_a.weight" and are looked up as "mtp.0.self_attn.wq_a",
+    # without the "model." prefix that the main model's regex adds.
+    #
+    # NOTE: this mapper is NOT used by load_weights and MUST NOT be used for
+    # LoRA name mapping either: it neither adds the "model." prefix nor
+    # remaps "mtp.{i}" to "model.layers.{num_hidden_layers + i}", so adapter
+    # keys mapped through it would match no wrapped module and LoRA would
+    # silently no-op. The draft model is never LoRA-wrapped; the LoRA worker
+    # manager reads the target model's mapper.
+    quant_weights_mapper = WeightsMapper(
+        orig_to_new_substr={
+            ".w1.": ".gate_proj.",
+            ".w2.": ".down_proj.",
+            ".w3.": ".up_proj.",
+            ".attn.": ".self_attn.",
+            ".ffn.": ".mlp.",
+            ".ffn_norm.": ".post_attention_layernorm.",
+            ".attn_norm.": ".input_layernorm.",
+            ".gate.bias": ".gate.e_score_correction_bias",
+        },
+        orig_to_new_suffix={".scale": ".weight_scale"},
+    )
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         assert vllm_config.speculative_config is not None
