@@ -18,6 +18,8 @@ from vllm_ascend.device.hardware_profile import (
 )
 from vllm_ascend.quantization.quant_type import A5_SUPPORT_MEGA_MOE_QUANT_TYPES, QuantType
 from vllm_ascend.utils import (
+    AscendDeviceType,
+    get_ascend_device_type,
     get_pcp_profile_num_tokens,
     has_layer_idx,
     is_drafter_moe_model,
@@ -488,11 +490,10 @@ def select_moe_comm_method(
     if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
     elif lora_config is not None and vllm_config.parallel_config.enable_expert_parallel:
-        # LoRA + EP requires AlltoAll because the MC2/FusedMC2 paths
-        # Ascend MoE LoRA cannot patch FusedMC2 path for dispatch_ffn_combine/mega_moe
-        # is a single fused C++ op. This covers both normal model
-        # forward and _dummy_run during profile_run.
-        moe_comm_type = MoECommType.ALLTOALL
+        if get_ascend_device_type() in (AscendDeviceType.A2, AscendDeviceType.A3):
+            moe_comm_type = MoECommType.ALLGATHER
+        else:
+            moe_comm_type = MoECommType.ALLTOALL
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER
     else:
