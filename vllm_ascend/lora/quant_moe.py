@@ -79,6 +79,14 @@ def _lora_aux_stream() -> torch.npu.Stream:
 
 
 def _lora_delta_buffer(rows, width, dtype, device) -> torch.Tensor:
+    """Isolated LoRA-delta buffer for the overlap paths.
+
+    The dtype must match the GEMM output the delta folds into:
+    lora_add_swiglu_quant_fused requires a same-dtype delta, and the
+    overwrite-mode expand writes in the buffer's dtype. Writing the delta
+    out and folding it with ``+=`` costs one extra rounding versus the
+    sequential path's in-place fp32-accumulated fold.
+    """
     key = (rows, width, dtype, device)
     buf = _DELTA_BUFS.get(key)
     if buf is None:
@@ -400,6 +408,8 @@ def _apply_dynamic_int8_moe_lora(
         group_list=mlp_compute_input.group_list,
         group_list_type=mlp_compute_input.group_list_type,
     )
+    if hasattr(lora_context, "combined_lora_idx_allgather"):
+        del lora_context.combined_lora_idx_allgather
     return down_out, before_gmm2_evt
 
 
@@ -575,6 +585,7 @@ def _apply_dynamic_int8_moe_lora_overlap_phase(
     group_list = mlp_compute_input.group_list
     group_list_type = mlp_compute_input.group_list_type
     input_dtype = hidden_states.dtype
+    device = hidden_states.device
 
     ev_x = torch.npu.Event()
     ev_x.record(main)
@@ -618,29 +629,57 @@ def _apply_dynamic_int8_moe_lora_overlap_phase(
         output_dtype=input_dtype,
     )[0]
     main.wait_event(ev13)
-    wrapper.add_lora_fused_moe(
-        y=gate_up_out,
-        x=hidden_states,  # unused by phase="expand"
-        lora_a_stacked=lora_context.w13_lora_a_stacked,
-        lora_b_stacked=lora_context.w13_lora_b_stacked,
-        adapter_enabled=lora_context.adapter_enabled,
-        fully_sharded=True,
-        group_list=group_list,
-        group_list_type=group_list_type,
-        combined_idx=combined_idx,
-        phase="expand",
-        shrink_buffers=buf13,
+    width13 = sum(b.shape[-2] for b in lora_context.w13_lora_b_stacked)
+    delta13 = _lora_delta_buffer(hidden_states.shape[0], width13, input_dtype, device)
+    fuse_epilogue = (
+        _fused_w13_epilogue_eligible(mlp_compute_input, lora_context, gate_up_out)
+        and delta13.shape == gate_up_out.shape
     )
+    if fuse_epilogue:
+        # Expand into an isolated zeroed delta so the fused kernel can fold
+        # it together with gate_up_out (same contract as the delta variant).
+        delta13.zero_()
+        wrapper.add_lora_fused_moe(
+            y=delta13,
+            x=hidden_states,  # unused by phase="expand"
+            lora_a_stacked=lora_context.w13_lora_a_stacked,
+            lora_b_stacked=lora_context.w13_lora_b_stacked,
+            adapter_enabled=lora_context.adapter_enabled,
+            fully_sharded=True,
+            group_list=group_list,
+            group_list_type=group_list_type,
+            combined_idx=combined_idx,
+            add_inputs=False,
+            phase="expand",
+            shrink_buffers=buf13,
+        )
+        activated, quantized_activated, activated_scale = torch.ops._C_ascend.lora_add_swiglu_quant_fused(
+            gate_up_out, delta13, mlp_compute_input.swiglu_limit
+        )
+    else:
+        wrapper.add_lora_fused_moe(
+            y=gate_up_out,
+            x=hidden_states,  # unused by phase="expand"
+            lora_a_stacked=lora_context.w13_lora_a_stacked,
+            lora_b_stacked=lora_context.w13_lora_b_stacked,
+            adapter_enabled=lora_context.adapter_enabled,
+            fully_sharded=True,
+            group_list=group_list,
+            group_list_type=group_list_type,
+            combined_idx=combined_idx,
+            phase="expand",
+            shrink_buffers=buf13,
+        )
 
-    activated = _apply_moe_activation(
-        gate_up_out,
-        mlp_compute_input.activation,
-        mlp_compute_input.swiglu_limit,
-        mlp_compute_input.swiglu_alpha,
-        mlp_compute_input.swiglu_beta,
-    )
-    if mlp_compute_input.topk_scales is not None:
-        activated *= mlp_compute_input.topk_scales
+        activated = _apply_moe_activation(
+            gate_up_out,
+            mlp_compute_input.activation,
+            mlp_compute_input.swiglu_limit,
+            mlp_compute_input.swiglu_alpha,
+            mlp_compute_input.swiglu_beta,
+        )
+        if mlp_compute_input.topk_scales is not None:
+            activated *= mlp_compute_input.topk_scales
 
     # mirror moe_lora_apply_w2: fold w2's cross-rank completion into the MoE
     # runner's final TP all-reduce (partial_expand), expand into this rank's
@@ -673,12 +712,13 @@ def _apply_dynamic_int8_moe_lora_overlap_phase(
         ev2 = torch.npu.Event()
         ev2.record(aux)
 
-    quantized_activated, activated_scale = DeviceOperator.npu_dynamic_quant(
-        hidden_states=activated,
-        dynamic_scale=None,
-        act_quant_type=torch.int8,
-        use_mxfp_quant=False,
-    )
+    if not fuse_epilogue:
+        quantized_activated, activated_scale = DeviceOperator.npu_dynamic_quant(
+            hidden_states=activated,
+            dynamic_scale=None,
+            act_quant_type=torch.int8,
+            use_mxfp_quant=False,
+        )
     before_gmm2_evt = main.record_event()
     down_out = DeviceOperator.npu_grouped_matmul_gmm2(
         hidden_states=quantized_activated,
