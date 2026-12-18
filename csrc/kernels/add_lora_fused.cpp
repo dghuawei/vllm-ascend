@@ -2,17 +2,16 @@
  * Copyright (c) 2026. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
- * Fused LoRA apply, split-kernel edition. Replaces the single
- * per-token kernel: at small batch (decode) one-token-per-block left most of
- * the 40 AIVs idle; this split fills the machine at any B and degrades to
- * the v1 mapping (one token per block) once B >= core count.
+ * Replaces the bgmv per-token kernel: at small batch one-token-per-block left
+ * most of the AIVs idle; this split fills the machine at any B and degrades to
+ * one-token-per-block once B >= AIVs cores count.
  *
  *   shrink kernel: z[s][t][r] = scale * sum_h x[t,h] * A_s[slot,r,h]
  *     grid: (slice, token, rank-group) units; each block streams its rank
  *     group's A rows over H1 tiles with the x tile cast once per tile.
  *     z is staged to a GM fp32 workspace [S][B][R] (32B-aligned writes).
  *   expand kernel: y[t, off+j] (+)= sum_r z[s][t][r] * B_s[slot,j,r]
- *     grid: (token, chunk) units over the CONCATENATED output range of up to
+ *     grid: (token, chunk) units over the concatenated output range of up to
  *     4 slices (qkv / gate_up / o_proj / qkvz); chunks are multiples of the
  *     W-tile quantum (8192/R) so tiles never split across blocks; a chunk may
  *     straddle slice boundaries (handled by per-slice intersection). expand ports
@@ -29,14 +28,7 @@
  *     offset_start == 0 (the kernels address y from column 0)
  *   - indices are int64; -1 skips the token (overwrite mode zeroes it)
  * Native fp16/bf16 (template T), fp32 accumulate, deterministic.
- *
- * EDITING NOTE: these kernels are parsed by the build's auto_gen tool —
- * pointer parameters MUST be written `__gm__ void* name` (star on the type,
- * not the name) or the generated launchers dereference them; and any kernel
- * signature change requires wiping the generated chain (build/.../auto_gen,
- * include/vllm_ascend_kernels, the *_precompile/preprocess/aic/aiv
- * device-prefix dirs) or stale launchers poison the rebuild.
- */
+*/
 
 #include "kernel_operator.h"
 #include "types.h"
@@ -185,7 +177,7 @@ private:
                     DataCopy(wLocal, wa_[s][aBase + (int64_t)rb * H1_], sub * n);
                 } else {
                     // we are copying 4 rows, but each rows is longer than TILE_H
-                    // TODO: replace it with 1 strided datacppy 
+                    // TODO: replace it with 1 strided datacopy 
                     for (uint32_t i = 0; i < sub; ++i)
                         DataCopy(wLocal[i * n], wa_[s][aBase + (int64_t)(rb + i) * H1_ + h0], n);
                 }
@@ -336,7 +328,7 @@ public:
 
 private:
     // intersect the chunk [gs, ge) with slice s's range; empty for padding
-    // slices (h2 == 0 gives b == offs_[s] <= a) — no separate skip needed
+    // slices (h2 == 0 gives b == offs_[s] <= a) --- no separate skip needed
     __aicore__ inline bool SliceOverlap(uint32_t s, uint32_t gs, uint32_t ge, uint32_t &a,
                                            uint32_t &b)
     {
@@ -602,7 +594,7 @@ extern void lora_shrink_impl(AscendType type, void *stream, void *x,
     AddLoraGrid g1 = PlanGrid(nSlices * batch * groups, aivNum);
 
     // pad descriptors to the fixed 4-slot launcher signature: unused slots
-    // repeat slot 0 (harmless — the AscendC op only reads h2-sized ranges)
+    // repeat slot 0 (harmless --- the AscendC op only reads h2-sized ranges)
     void *waf[4];
     for (uint32_t i = 0; i < 4; ++i) {
         waf[i] = wa[i < nSlices ? i : 0];
@@ -622,8 +614,8 @@ extern void lora_shrink_impl(AscendType type, void *stream, void *x,
 }
 
 // expand: (token, chunk) units over the concatenated output range; chunk is a
-// multiple of the W-tile quantum (8192/R) and capped at Y_OUT_TILE (tmpY_
-// size). Reads the z workspace (z_in) produced either by lora_shrink_impl
+// multiple of the W-tile quantum (8192/R) and capped at Y_OUT_TILE (tmpY_size).
+// Reads the z workspace (z_in) produced either by lora_shrink_impl
 // above or by any other shrink kernel that wrote into the same [S,B,R]
 // fp32 layout (gmm/bgmv shrink paths use the identical buffer shape).
 extern void lora_expand_impl(AscendType type, void *stream, void *z_in,
@@ -646,7 +638,7 @@ extern void lora_expand_impl(AscendType type, void *stream, void *z_in,
         wantChunks = 1;
     }
     // outPerTile in {128, 256, 512, 1024} (R in {8,16,32,64}) divides
-    // Y_OUT_TILE, so a plain cap preserves the W-tile quantum — no alignment
+    // Y_OUT_TILE, so a plain cap preserves the W-tile quantum --- no alignment
     // fixups needed
     uint32_t chunk = outPerTile * ((totalH2 + wantChunks * outPerTile - 1) / (wantChunks * outPerTile));
     if (chunk > Y_OUT_TILE) {
