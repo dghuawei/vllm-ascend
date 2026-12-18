@@ -17,6 +17,7 @@ from vllm_ascend.lora.quant_moe import (
     QuantMoELoRAImpl,
     _apply_moe_activation,
     _fused_w13_epilogue_eligible,
+    _lora_overlap_eligible,
     quant_apply_mlp_with_moe_lora,
     register_quant_moe_lora_impl,
     validate_quant_moe_lora_activation_input,
@@ -139,7 +140,9 @@ def test_dynamic_int8_lora_injects_at_float_boundaries(comm_type, mlp_input, mon
             mlp_input.topk_ids,
         )
         recover_all2all.assert_not_called()
-        assert mlp_input.lora_context.combined_lora_idx_allgather is routing[0]
+        # w13 built the index and w2 consumed it; the stash is cleaned up
+        # after the layer instead of lingering for the staleness guard.
+        assert not hasattr(mlp_input.lora_context, "combined_lora_idx_allgather")
     else:
         recover_all2all.assert_called_once_with(
             mlp_input.lora_context,
@@ -879,3 +882,151 @@ def test_illegal_width_rejected(width):
     gate_up, delta = _make_inputs(8, width, torch.bfloat16, seed=width)
     with pytest.raises(RuntimeError, match="multiple of 64"):
         torch.ops._C_ascend.lora_add_swiglu_quant_fused(gate_up, delta, 0.0)
+
+
+# End-to-end consistency of the W8A8 MoE LoRA paths: the aux-stream overlap
+# variants (shrink_and_expand for the non-sharded path, shrink_only for fully-sharded TP) must
+# produce the same down_out as the sequential path on the same batch. The
+# grouped matmuls are einsum fakes; the quant, the LoRA kernels and the fused
+# swiglu-quant epilogue are real.
+
+OV_ROWS, OV_E, OV_L, OV_R, OV_K, OV_I, OV_H = 8, 2, 2, 16, 128, 64, 96
+# gate_up width = 2 * OV_I = 128 -> (128 // 2) % 64 == 0: fused epilogue eligible
+
+
+def _fake_grouped_matmul(*, x, weight, scale, per_token_scale, group_list, output_dtype, **kwargs):
+    """Deterministic per-group dequant matmul standing in for the aclnn gmm."""
+    q = x[0].float()
+    ps = per_token_scale[0].float().reshape(q.shape[0], 1)
+    w = weight[0].float()
+    s = scale[0].float()
+    out = torch.zeros(q.shape[0], w.shape[-2], dtype=torch.float32, device=q.device)
+    start = 0
+    for e, cnt in enumerate(group_list.tolist()):
+        cnt = int(cnt)
+        if cnt:
+            rows = slice(start, start + cnt)
+            out[rows] = (q[rows] * ps[rows]) @ (w[e] * s[e].unsqueeze(1)).transpose(0, 1)
+        start += cnt
+    return [out.to(output_dtype)]
+
+
+def _fake_grouped_matmul_gmm2(
+    *, hidden_states, weight, weight_scale, per_token_scale, group_list, input_dtype, **kwargs
+):
+    q = hidden_states.float()
+    ps = per_token_scale.float().reshape(q.shape[0], 1)
+    w = weight[0].float()
+    s = weight_scale[0].float()
+    out = torch.zeros(q.shape[0], w.shape[-2], dtype=torch.float32, device=q.device)
+    start = 0
+    for e, cnt in enumerate(group_list.tolist()):
+        cnt = int(cnt)
+        if cnt:
+            rows = slice(start, start + cnt)
+            out[rows] = (q[rows] * ps[rows]) @ (w[e] * s[e].unsqueeze(1)).transpose(0, 1)
+        start += cnt
+    return out.to(input_dtype)
+
+
+def _make_overlap_weights():
+    w1 = (torch.randn(OV_E, 2 * OV_I, OV_K, device=DEV) * 0.05).to(torch.int8)
+    w2 = (torch.randn(OV_E, OV_H, OV_I, device=DEV) * 0.05).to(torch.int8)
+    return MoEWeights(
+        w1=[w1],
+        w2=[w2],
+        w1_scale=[torch.rand(OV_E, 2 * OV_I, device=DEV)],
+        w2_scale=[torch.rand(OV_E, OV_H, device=DEV)],
+    )
+
+
+def _make_overlap_context(fully_sharded: bool) -> SimpleNamespace:
+    wrapper = object.__new__(PunicaWrapperNPU)
+    wrapper._no_lora_cpu = torch.tensor(False, dtype=torch.bool)
+    wrapper._lora_custom_ops = True
+    wrapper._token_lora_indices = torch.tensor([0, 0, 1, 1, -1, 0, 1, -1], dtype=torch.long, device=DEV)
+    wrapper.indices_len = [OV_ROWS, OV_ROWS]
+    scale = 0.05
+    return SimpleNamespace(
+        punica_wrapper=wrapper,
+        adapter_enabled=torch.ones(OV_L + 1, dtype=torch.int32, device=DEV),
+        w13_lora_a_stacked=tuple(
+            (torch.randn(OV_L, OV_E, OV_R, OV_K, device=DEV) * scale).bfloat16() for _ in range(2)
+        ),
+        w13_lora_b_stacked=tuple(
+            (torch.randn(OV_L, OV_E, OV_I, OV_R, device=DEV) * scale).bfloat16() for _ in range(2)
+        ),
+        w2_lora_a_stacked=((torch.randn(OV_L, OV_E, OV_R, OV_I, device=DEV) * scale).bfloat16(),),
+        w2_lora_b_stacked=((torch.randn(OV_L, OV_E, OV_H, OV_R, device=DEV) * scale).bfloat16(),),
+        fully_sharded=fully_sharded,
+        use_ep=False,
+        top_k=1,
+        tp_size=1,
+        tp_rank=0,
+    )
+
+
+def _make_overlap_input(lora_context, weights, topk_scales) -> MoEMlpComputeInput:
+    return MoEMlpComputeInput(
+        hidden_states=(torch.randn(OV_ROWS, OV_K, device=DEV) * 0.3).bfloat16(),
+        group_list=torch.tensor([4, 4], dtype=torch.int64, device=DEV),
+        group_list_type=1,
+        dynamic_scale=None,
+        topk_scales=topk_scales,
+        weights=weights,
+        quant=MoEQuantParams(quant_type=QuantType.W8A8),
+        fusion=True,
+        activation="silu",
+        expanded_row_idx=torch.arange(OV_ROWS, dtype=torch.int32, device=DEV),
+        topk_ids=torch.tensor([[0], [0], [0], [0], [1], [1], [1], [1]], dtype=torch.int32, device=DEV),
+        lora_context=lora_context,
+    )
+
+
+def _run_w8a8_lora_path(mlp_input) -> tuple[torch.Tensor, str | None]:
+    chosen: dict = {}
+
+    def _eligible_spy(*args, **kwargs):
+        chosen["variant"] = _lora_overlap_eligible(*args, **kwargs)
+        return chosen["variant"]
+
+    with (
+        patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx,
+        patch(f"{QUANT_MOE}.get_current_vllm_config_or_none", return_value=None),
+        patch(f"{QUANT_MOE}.torch_npu.npu_grouped_matmul", _fake_grouped_matmul),
+        patch(f"{QUANT_MOE}.DeviceOperator.npu_grouped_matmul_gmm2", _fake_grouped_matmul_gmm2),
+        patch(f"{QUANT_MOE}._lora_overlap_eligible", _eligible_spy),
+        patch("vllm_ascend.lora.punica_npu.get_tensor_model_parallel_world_size", return_value=1),
+    ):
+        extra_ctx.moe_comm_type = MoECommType.ALLGATHER
+        out, _ = quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
+    torch.npu.synchronize()
+    return out, chosen["variant"]
+
+
+@pytest.mark.parametrize("with_topk_scales", [False, True])
+@npu_only
+def test_overlap_variants_match_sequential_path(monkeypatch, with_topk_scales) -> None:
+    """The shrink_and_expand and shrink_only overlap modes must match the
+    sequential path.
+
+    with_topk_scales=False keeps the fused swiglu-quant epilogue eligible
+    (all three paths fuse); True disables it (all three take the unfused
+    activation + quant route).
+    """
+    from vllm_ascend import envs
+
+    torch.manual_seed(61)
+    topk_scales = torch.rand(OV_ROWS, 1, device=DEV, dtype=torch.float32) if with_topk_scales else None
+    weights = _make_overlap_weights()
+
+    for fully_sharded, variant in ((False, "shrink_and_expand"), (True, "shrink_only")):
+        outs = {}
+        for overlap in (0, 1):
+            ctx = _make_overlap_context(fully_sharded)
+            mlp_input = _make_overlap_input(ctx, weights, topk_scales)
+            monkeypatch.setattr(envs, "VLLM_ASCEND_LORA_MOE_OVERLAP", overlap)
+            outs[overlap], chosen = _run_w8a8_lora_path(mlp_input)
+            assert chosen == (variant if overlap else None), chosen
+        err = (outs[0].float() - outs[1].float()).abs().max().item()
+        assert err < 2e-2, f"{variant} overlap vs sequential: max_err={err}"

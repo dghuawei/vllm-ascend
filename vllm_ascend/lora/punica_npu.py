@@ -715,8 +715,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
         add_inputs=False writes the LoRA delta into ``y`` without
         accumulating (used by the aux-stream overlap path: ``y`` is then an
-        isolated delta buffer the caller zeroes and folds into the GEMM
-        output afterwards).
+        isolated delta buffer the caller folds into the GEMM output
+        afterwards; the expand fully writes it, inactive rows as zero).
 
         partial_expand: fully-sharded w2-style apply only (input-sharded A,
         full rank). Skips the dedicated shrink all-reduce and expands this
