@@ -11,8 +11,8 @@ from vllm.distributed import (
 )
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
 
-from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
 from vllm_ascend import envs
+from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.lora_ops import _LORA_WRAPPER_IDS, _LORA_WRAPPERS, _lora_is_capturing, lora_linear
 from vllm_ascend.lora.utils import refresh_all_lora_classes
@@ -52,7 +52,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
     _use_triton_lora = False
     _lora_custom_ops = False
-    ascend_device_type = None
+    _use_torch_ops = False
 
     def __init__(self, max_num_batched_tokens: int, max_batches: int, device: torch.device | str, **kwargs):
         PunicaWrapperBase.__init__(self, max_num_batched_tokens, max_batches, device)
@@ -63,7 +63,6 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self._lora_triton_workspaces: dict[int, torch.Tensor] = {}
         self.lora_config = kwargs.get("lora_config")
         ascend_device_type = get_ascend_device_type()
-        self.ascend_device_type = ascend_device_type
         self._lora_custom_ops = ascend_device_type == AscendDeviceType.A2 and hasattr(
             torch.ops._C_ascend, "set_lora_fast_kernel_enabled"
         )
@@ -158,7 +157,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         # PunicaWrapperBase computes this only for prefill. Decode must also
         # choose between the active-LoRA and base-only quantized MoE paths.
         self.no_lora = not any(lora_id > 0 for lora_id in mapping.index_mapping)
-        # The fused add_lora ops consume the prefill metadata on every batch,
+        # The add_lora ops consume the prefill metadata on every batch,
         # so prepare it for decode batches too.
         if self._lora_custom_ops:
             self._update_prefill_metadata(self.token_lora_indices)
@@ -278,8 +277,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         # Torch SGMV uses repeat_interleave without output_size, which needs
         # synchronization to determine the output shape. During capture, use
         # Torch BGMV with the existing per-token indices. Eager still uses SGMV.
-        return not ((self._use_torch_ops or self.ascend_device_type == AscendDeviceType._310P)
-                    and self._in_graph_mode())
+        return not (self._use_torch_ops and self._in_graph_mode())
 
     def _apply_expand(
         self,
@@ -406,12 +404,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         if self.no_lora:
             return
         x = x.to(torch.float32)
-        if self._use_sgmv():
-            self.sgmv_expand(x, lora_b_stacked, y, *self.prefill_metadata, add_inputs)
-        else:
-            self._expand_decode(y, x, lora_b_stacked, add_inputs)
+        expand = self._expand_prefill if self._use_sgmv() else self._expand_decode
+        expand(y, x, lora_b_stacked, add_inputs)
 
-    def add_lora(
+    def add_lora_dense(
         self,
         y: torch.Tensor,
         x: torch.Tensor,
@@ -511,6 +507,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             list(lora_b_stacked),
             scale,
             list(output_slices),
+            kwargs.get("packed_lora_a"),
+            kwargs.get("packed_lora_b"),
+            kwargs.get("add_inputs", True),
         )
 
     def _lora_linear_kernel(
@@ -541,7 +540,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             and x.dtype in (torch.float16, torch.bfloat16)
             and y.dtype == x.dtype
         ):
-            self.add_lora(y, x, lora_a, lora_b, scale, slices, add_inputs=add_inputs)
+            self.add_lora_dense(y, x, lora_a, lora_b, scale, slices, add_inputs=add_inputs)
             return
         buffer = self._get_shrink_buffer(len(slices), x.size(0), r, x.device)
         self.add_shrink(buffer, x, lora_a, scale)
@@ -874,7 +873,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                     "add_lora_fused_moe requires either combined_idx or (expert_ids, token_lora_mapping)"
                 )
             combined_idx = build_combined_lora_idx_allgather(
-                token_lora_mapping, expert_ids, adapter_enabled, num_experts,
+                token_lora_mapping,
+                expert_ids,
+                adapter_enabled,
+                num_experts,
             )
         shrink_idx = expand_idx = combined_idx
         if experts_a != experts_b:

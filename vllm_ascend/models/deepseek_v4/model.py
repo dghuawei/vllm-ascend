@@ -1083,7 +1083,7 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
     # stray dense mtp key (e.g. mtp.0.self_attn.wq_a) would otherwise fail
     # check_unexpected_modules and abort loading of the whole adapter.
     lora_skip_prefixes = ["mtp."]
-    hf_to_    model_cls = DeepseekV4Model
+    model_cls = DeepseekV4Model
     # Hash-MoE routing needs token IDs on later PP stages.
     requires_raw_input_tokens = True
 

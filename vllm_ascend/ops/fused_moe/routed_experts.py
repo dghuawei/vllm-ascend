@@ -268,10 +268,12 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         if lora_context is not None:  # LoRA applied
             from vllm_ascend.lora.fused_moe import (
                 _build_combined_lora_idx_allgather,
+                _pad_allgather_lora_groups,
                 _recover_moe_lora_routing_all2all,
                 moe_lora_apply_w13,
             )
 
+            lora_group_list = mlp_compute_input.group_list
             if mlp_compute_input.expanded_row_idx is not None and mlp_compute_input.topk_ids is not None:
                 # AllGather path: single-pass combined index (replaces the
                 # recovery + build chain), stashed for the w13/w2 applies.
@@ -281,6 +283,8 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                     mlp_compute_input.topk_ids,
                 )
                 self._lora_routing = None
+                if getattr(lora_context, "use_ep", False) and mlp_compute_input.group_list_type == 1:
+                    lora_group_list = _pad_allgather_lora_groups(lora_group_list, hidden_states.shape[0])
             elif getattr(lora_context, "exchanged_lora_indices", None) is not None:
                 # AlltoAll path: tokens already sorted by expert after exchange.
                 self._lora_routing = _recover_moe_lora_routing_all2all(
@@ -294,12 +298,13 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                     "(AlltoAll). Neither was provided."
                 )
 
+            self._lora_group_list = lora_group_list
             delta = moe_lora_apply_w13(
                 lora_context,
                 gate_up_out=gate_up_out,
                 hidden_states=hidden_states,
                 lora_routing=self._lora_routing,
-                group_list=mlp_compute_input.group_list,
+                group_list=self._lora_group_list,
                 group_list_type=mlp_compute_input.group_list_type,
             )
             if delta is not None:
@@ -336,18 +341,19 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         # moe_lora_apply_w2 consumes the combined_lora_idx_allgather stash instead --
         # gating on _lora_routing here silently skipped the w2 (down_proj)
         # delta for every unquantized TP/AllGather deployment.
-        if self.lora_context is not None:
+        if mlp_compute_input.lora_context is not None:
             from vllm_ascend.lora.fused_moe import moe_lora_apply_w2
 
             moe_lora_apply_w2(
-                self.lora_context,
+                mlp_compute_input.lora_context,
                 down_out=hidden_states,
                 silu_out=silu_out,
                 lora_routing=self._lora_routing,
-                group_list=mlp_compute_input.group_list,
+                group_list=self._lora_group_list,
                 group_list_type=mlp_compute_input.group_list_type,
             )
             self._lora_routing = None
+            self._lora_group_list = None
         return hidden_states
 
 

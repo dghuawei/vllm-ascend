@@ -211,16 +211,17 @@ def _assert_ascend_moe_lora_supported(base_layer: nn.Module) -> None:
         )
 
 
-def _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids):
-    """Align rank-local expert IDs and adapter slots with the fixed-size dispatch buffer."""
-    num_tokens = topk_ids.shape[0]
+def _ep_allgather_slots(lora_context, num_tokens):
     slots = getattr(lora_context, "gathered_lora_indices", None)
-    if lora_context.dp_size > 1 and (
+    if getattr(lora_context, "dp_size", 1) > 1 and (
         slots is None or getattr(lora_context.punica_wrapper, "moe_lora_slot_ids", None) is None
     ):
         raise ValueError("AllGather EP LoRA with DP > 1 requires cross-DP adapter coordination and gathered slots.")
     if slots is None:
-        slots = lora_context.punica_wrapper.token_lora_indices[:num_tokens]
+        slots = getattr(lora_context, "split_lora_indices", None)
+        if slots is None:
+            slots = lora_context.punica_wrapper.token_lora_indices
+        slots = slots[:num_tokens]
         if slots.numel() < num_tokens:
             slots = torch.nn.functional.pad(slots, (0, num_tokens - slots.numel()), value=-1)
     elif slots.numel() != num_tokens:
@@ -228,11 +229,17 @@ def _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids):
 
     # A shorter replay only overwrites the live prefix of the captured slot
     # buffer. The runner's mask is local; cross-DP slots are padded before gather.
-    if lora_context.dp_size == 1 and is_forward_context_available():
+    if getattr(lora_context, "dp_size", 1) == 1 and is_forward_context_available():
         padding = get_forward_context().is_padding
         if padding is not None and padding.shape == slots.shape:
             slots = slots.masked_fill(padding, -1)
 
+    return slots
+
+
+def _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids):
+    """Align rank-local expert IDs and adapter slots with the fixed-size dispatch buffer."""
+    slots = _ep_allgather_slots(lora_context, topk_ids.shape[0])
     # Match the contiguous active_expert_range used by AllGather dispatch.
     count = lora_context.local_num_experts
     experts = topk_ids.reshape(-1) - lora_context.ep_rank * count
@@ -294,56 +301,39 @@ def _recover_moe_lora_routing_allgather(lora_context, expanded_row_idx, topk_ids
     lora_indices = getattr(lora_context, "split_lora_indices", None)
     if lora_indices is None:
         lora_indices = lora_context.punica_wrapper.token_lora_indices
-    orig_token = inv // top_k
-    orig_token = orig_token.clamp_(max=lora_indices.numel() - 1)
-    lora_per_row = lora_indices[orig_token]
+    num_tokens = topk_ids.numel() // top_k
+    if lora_indices.numel() < num_tokens:
+        lora_indices = torch.nn.functional.pad(lora_indices, (0, num_tokens - lora_indices.numel()), value=-1)
+    lora_per_row = lora_indices[inv // top_k]
 
-    if getattr(lora_context, "use_ep", False):
-        # Same contiguous-sharding formula as the AllGather dispatcher's
-        # active_expert_range: first = ep_rank * num_local_experts.
-        from vllm.distributed.parallel_state import get_ep_group
-
-        num_local_experts = lora_context.local_num_experts
-        first_expert_idx = get_ep_group().rank_in_group * num_local_experts
-        local_expert = expert_per_row - first_expert_idx
-        local_row = (local_expert >= 0) & (local_expert < num_local_experts)
-        # Rows outside the local range (other ranks' pairs and the undefined
-        # tail) must not index the EP-sharded LoRA stacks: clamp the expert
-        # id for safety and disable the adapter slot so add_lora_fused_moe's
-        # combined gather index becomes -1 (bgmv skips those rows entirely).
-        expert_per_row = local_expert.clamp_(0, num_local_experts - 1)
-        lora_per_row = torch.where(local_row, lora_per_row, torch.full_like(lora_per_row, -1))
-    return expert_per_row, lora_per_row
+    return expert_per_row, torch.where(active[inv], lora_per_row, -1)
 
 
 def _build_combined_lora_idx_allgather(lora_context, expanded_row_idx, topk_ids):
-    """Build the per-row combined gather index (AG path).
-
-    aten builds the unique fp32 sort keys and argsorts them; the in-tree
-    kernel (torch.ops._C_ascend.build_combined_lora_idx_allgather,
-    csrc/kernels/combined_lora_idx_allgather.cpp) then folds the per-pair
-    slot/expert/adapter lookup into a single gather pass.
-    Bit-identical to _build_combined_lora_idx_allgather_torch, which is kept
-    as the reference implementation for the equality tests.
-    """
-    if not getattr(lora_context.punica_wrapper, "_lora_custom_ops", True):
+    """Build one per-row gather index for the gate/up and down projections."""
+    if (
+        getattr(lora_context.punica_wrapper, "_lora_custom_ops", False) is not True
+        or expanded_row_idx.dtype not in (torch.int32, torch.int64)
+        or topk_ids.dtype not in (torch.int32, torch.int64)
+        or expanded_row_idx.numel() == 0
+    ):
         return _build_combined_lora_idx_allgather_torch(lora_context, expanded_row_idx, topk_ids)
-    # token->slot mapping: prefer the TP-split shard when present
-    lora_indices = getattr(lora_context, "split_lora_indices", None)
-    if lora_indices is None:
-        lora_indices = lora_context.punica_wrapper.token_lora_indices
+
+    num_experts = _lora_expert_count(lora_context)
     first_expert_idx = 0
     if getattr(lora_context, "use_ep", False):
-        # Same contiguous-sharding formula as the AllGather dispatcher's
-        # active_expert_range: first = ep_rank * num_local_experts.
-        from vllm.distributed.parallel_state import get_ep_group
-
-        first_expert_idx = get_ep_group().rank_in_group * lora_context.local_num_experts
-    num_experts = lora_context.w13_lora_a_stacked[0].shape[1]
+        slots = _ep_allgather_slots(lora_context, topk_ids.shape[0])
+        first_expert_idx = lora_context.ep_rank * lora_context.local_num_experts
+    else:
+        slots = getattr(lora_context, "split_lora_indices", None)
+        if slots is None:
+            slots = lora_context.punica_wrapper.token_lora_indices
+    if slots.dtype != torch.long or not expanded_row_idx.is_contiguous() or not topk_ids.is_contiguous():
+        return _build_combined_lora_idx_allgather_torch(lora_context, expanded_row_idx, topk_ids)
     return torch.ops._C_ascend.build_combined_lora_idx_allgather(
         expanded_row_idx,
         topk_ids,
-        lora_indices,
+        slots,
         lora_context.adapter_enabled,
         first_expert_idx,
         num_experts,
@@ -351,52 +341,26 @@ def _build_combined_lora_idx_allgather(lora_context, expanded_row_idx, topk_ids)
     )
 
 
+def _pad_allgather_lora_groups(group_list: torch.Tensor, rows: int) -> torch.Tensor:
+    # AllGather EP leaves inactive rows in a fixed-size buffer. The grouped
+    # LoRA matmul needs counts covering the buffer; its -1 indices mask the tail.
+    tail = rows - group_list[:-1].sum()
+    return torch.cat((group_list[:-1], tail.to(group_list.dtype).view(1)))
+
+
+def _lora_expert_count(lora_context):
+    a = lora_context.w13_lora_a_stacked[0]
+    b_stacked = getattr(lora_context, "w13_lora_b_stacked", ())
+    return max(a.shape[1], b_stacked[0].shape[1]) if b_stacked else a.shape[1]
+
+
 def _build_combined_lora_idx_allgather_torch(lora_context, expanded_row_idx, topk_ids):
-    """Reference torch implementation of the combined gather index (AG path).
+    from vllm_ascend.lora.punica_npu import build_combined_lora_idx_allgather
 
-    Produces the combined value per (token, k) pair and applies ONE final
-    gather by the argsort inverse, instead of recovering two per-row tensors
-    and recombining them.
-
-    Row semantics: rows whose pair routed to another rank (or the undefined
-    tail) land on inactive pairs and receive the -1 sentinel.
-    """
-    top_k = lora_context.top_k
-    dest = expanded_row_idx.reshape(-1).to(torch.long)
-    num_pairs = dest.numel()
-    active = dest >= 0
-    # Identical key construction to _recover_moe_lora_routing_allgather, so
-    # `inv` is bit-identical (see its fp32-sort rationale).
-    keys = torch.where(active, dest, num_pairs + torch.arange(num_pairs, device=dest.device))
-    inv = torch.argsort(keys.to(torch.float32))
-
-    # Per-pair LoRA slot: pair p belongs to token p // top_k.
-    lora_indices = getattr(lora_context, "split_lora_indices", None)
-    if lora_indices is None:
-        lora_indices = lora_context.punica_wrapper.token_lora_indices
-    num_tokens = min(num_pairs // top_k, lora_indices.numel())
-    # NOTE: expand+reshape, NOT repeat_interleave -- NPU's repeat_interleave
-    # degrades catastrophically at prefill sizes (~14ms at 98k pairs vs
-    # ~36us for this copy). Bitwise-equal output.
-    slot_pairs = lora_indices[:num_tokens].unsqueeze(1).expand(num_tokens, top_k).reshape(-1)
-    if slot_pairs.numel() < num_pairs:  # shapes are static per captured graph
-        slot_pairs = torch.nn.functional.pad(slot_pairs, (0, num_pairs - slot_pairs.numel()), value=-1)
-
-    # Per-pair local expert id (identity without EP).
-    if getattr(lora_context, "use_ep", False):
-        from vllm.distributed.parallel_state import get_ep_group
-
-        num_local_experts = lora_context.local_num_experts
-        first_expert_idx = get_ep_group().rank_in_group * num_local_experts
-        expert_pairs = topk_ids.reshape(-1).to(torch.long) - first_expert_idx
-    else:
-        expert_pairs = topk_ids.reshape(-1).to(torch.long)
-
-    num_experts = lora_context.w13_lora_a_stacked[0].shape[1]
-    slot_safe = slot_pairs.clamp(min=0)
-    enabled = active & (slot_pairs >= 0) & lora_context.adapter_enabled[slot_safe].bool()
-    combined_pairs = torch.where(enabled, slot_safe * num_experts + expert_pairs, -1)
-    return combined_pairs[inv].contiguous()
+    experts, slots = _recover_moe_lora_routing_allgather(lora_context, expanded_row_idx, topk_ids)
+    return build_combined_lora_idx_allgather(
+        slots, experts, lora_context.adapter_enabled, _lora_expert_count(lora_context)
+    )
 
 
 def _recover_moe_lora_routing_all2all(
@@ -423,10 +387,10 @@ def _recover_moe_lora_routing_all2all(
     # on the vector cores (repeat_interleave with tensor repeats takes a slower
     # path). Output length stays sum(group_list)-dependent as before
     group_ends = torch.cumsum(group_list.to(torch.int64), dim=0)
-    num_rows = int(group_ends[-1])
+    lora_per_row = exchanged_lora_indices.reshape(-1).to(torch.long)
+    num_rows = int(group_ends[-1]) if group_ends.numel() else 0
     expert_per_row = torch.searchsorted(group_ends, torch.arange(num_rows, device=group_list.device), right=True)
 
-    lora_per_row = exchanged_lora_indices.reshape(-1).to(torch.long)
     if expert_per_row.numel() != lora_per_row.numel():
         raise AssertionError(
             "AlltoAll MoE LoRA routing metadata is misaligned: "
@@ -459,123 +423,66 @@ def moe_lora_apply_w13(
     Returns:
         The delta when it was not folded into ``gate_up_out``, else None.
     """
-    # AG callers (quant_moe / unquant_apply_mlp) stash the single-pass
-    # combined index built by _build_combined_lora_idx_allgather directly;
-    # A2A callers pass the recovered routing pair and we build here
+    expert_ids, slots = lora_routing if lora_routing is not None else (None, None)
+    if expert_ids is not None and expert_ids.numel() == 0:
+        return None
     combined_idx = getattr(lora_context, "combined_lora_idx_allgather", None)
-    if combined_idx is not None and combined_idx.numel() != gate_up_out.shape[0]:
-        combined_idx = None  # stale stash: fall through to the routing path
-    if combined_idx is None:
-        if lora_routing is None:
-            raise AssertionError("moe_lora_apply_w13 requires either a stashed combined index or a routing pair")
-        expert_per_row, lora_per_row = lora_routing
-        # EP rank may receive 0 dispatched tokens when all tokens route to
-        # experts on other ranks. Skip LoRA to avoid passing empty tensors
-        # to add_lora_fused_moe (which can trigger NPU kernel crashes).
-        if expert_per_row.numel() == 0:
-            return None
-        # The w13 and w2 applies of this layer share one routing, hence one
-        # combined gather index: build it once here, stash it for w2, and
-        # pass it through explicitly.
-        from vllm_ascend.lora.punica_npu import build_combined_lora_idx_allgather
+    if lora_routing is not None:
+        combined_idx = None
+        if getattr(lora_context.punica_wrapper, "_lora_custom_ops", False) is True:
+            from vllm_ascend.lora.punica_npu import build_combined_lora_idx_allgather
 
-        combined_idx = build_combined_lora_idx_allgather(
-            lora_per_row,
-            expert_per_row,
-            lora_context.adapter_enabled,
-            lora_context.w13_lora_a_stacked[0].shape[1],
-        )
+            combined_idx = build_combined_lora_idx_allgather(
+                slots, expert_ids, lora_context.adapter_enabled, _lora_expert_count(lora_context)
+            )
         lora_context.combined_lora_idx_allgather = combined_idx
-        return lora_context.punica_wrapper.add_lora_fused_moe(
-            y=gate_up_out,
-            x=hidden_states,
-            lora_a_stacked=lora_context.w13_lora_a_stacked,
-            lora_b_stacked=lora_context.w13_lora_b_stacked,
-            expert_ids=expert_per_row,
-            adapter_enabled=lora_context.adapter_enabled,
-            fully_sharded=lora_context.fully_sharded,
-            token_lora_mapping=lora_per_row,
-            group_list=group_list,
-            combined_idx=combined_idx,
-        )
-    if combined_idx.numel() == 0:
+    if combined_idx is not None and combined_idx.numel() == 0:
         return None
     return lora_context.punica_wrapper.add_lora_fused_moe(
         y=gate_up_out,
         x=hidden_states,
         lora_a_stacked=lora_context.w13_lora_a_stacked,
         lora_b_stacked=lora_context.w13_lora_b_stacked,
-        expert_ids=None,
+        expert_ids=expert_ids,
         adapter_enabled=lora_context.adapter_enabled,
-        fully_sharded=lora_context.fully_sharded,
+        fully_sharded=getattr(lora_context, "fully_sharded", False),
+        token_lora_mapping=slots,
         group_list=group_list,
         group_list_type=group_list_type,
         combined_idx=combined_idx,
     )
 
 
-def moe_lora_apply_w2(
-    lora_context,
-    *,
-    down_out,
-    silu_out,
-    lora_routing,
-    group_list=None,
-    group_list_type=1,
-):
-    """Add the w2 LoRA delta into ``down_out`` (in place), after the down GMM.
-
-    Reuses the per-row routing computed by ``moe_lora_apply_w13``; ``silu_out``
-    is the activation output that fed the base down GMM.
-    """
-    # AG path: the stash holds the single-pass combined index (built by the
-    # caller or by w13); A2A path: recover the routing pair and build here.
+def moe_lora_apply_w2(lora_context, *, down_out, silu_out, lora_routing, group_list=None, group_list_type=1):
+    """Add the down projection's LoRA delta and clear per-forward indices."""
+    expert_ids, slots = lora_routing if lora_routing is not None else (None, None)
+    if expert_ids is not None and expert_ids.numel() == 0:
+        reset_lora_indices(lora_context)
+        return
     combined_idx = getattr(lora_context, "combined_lora_idx_allgather", None)
     if combined_idx is not None and combined_idx.numel() != down_out.shape[0]:
-        combined_idx = None  # stale stash: fall through to the routing path
-    expert_per_row = token_lora_mapping = None
-    if combined_idx is None:
-        if lora_routing is None:
-            raise AssertionError("moe_lora_apply_w2 requires either a stashed combined index or a routing pair")
-        expert_per_row, token_lora_mapping = lora_routing
-        # EP rank may receive 0 dispatched tokens; skip LoRA to avoid NPU
-        # kernel crashes with empty tensors.
-        if expert_per_row.numel() == 0:
-            return None
-    offset = 0
-    if lora_context.fully_sharded:
-        shard_size = lora_context.w2_lora_b_stacked[0].shape[-2]
-        offset = shard_size * lora_context.tp_rank
-    # S-LoRA fold: with input-sharded (full-rank) A under TP-only, this
-    # rank's partial shrink expands into its own output slice and the MoE
-    # runner's final TP all-reduce completes the delta, so the dedicated
-    # w2 all-reduce can be skipped. Never under EP: the FS sharding group
-    # and the combine collectives do not match there (and FS+EP is blocked
-    # upstream anyway).
+        combined_idx = None
+    fully_sharded = getattr(lora_context, "fully_sharded", False)
+    offset = lora_context.w2_lora_b_stacked[0].shape[-2] * lora_context.tp_rank if fully_sharded else 0
     partial_expand = (
-        lora_context.fully_sharded
-        and getattr(lora_context, "tp_size", 1) > 1
-        and not getattr(lora_context, "use_ep", False)
+        fully_sharded and getattr(lora_context, "tp_size", 1) > 1 and not getattr(lora_context, "use_ep", False)
     )
-    # add_lora_moe_expand folds the delta into down_out in place
-    lora_context.punica_wrapper.add_lora_fused_moe(
-        y=down_out,
-        x=silu_out,
-        lora_a_stacked=lora_context.w2_lora_a_stacked,
-        lora_b_stacked=lora_context.w2_lora_b_stacked,
-        expert_ids=expert_per_row,
-        adapter_enabled=lora_context.adapter_enabled,
-        fully_sharded=lora_context.fully_sharded,
-        partial_expand=partial_expand,
-        offset=offset,
-        token_lora_mapping=token_lora_mapping,
-        group_list=group_list,
-        group_list_type=group_list_type,
-        combined_idx=combined_idx,
-    )
-    # Clear per-forward intermediate indices now that the LoRA delta
-    # for this layer has been fully applied — they are not needed for
-    # the remaining combine/finalize stages.
+    if combined_idx is None or combined_idx.numel() != 0:
+        lora_context.punica_wrapper.add_lora_fused_moe(
+            y=down_out,
+            x=silu_out,
+            lora_a_stacked=lora_context.w2_lora_a_stacked,
+            lora_b_stacked=lora_context.w2_lora_b_stacked,
+            expert_ids=expert_ids,
+            adapter_enabled=lora_context.adapter_enabled,
+            fully_sharded=fully_sharded,
+            partial_expand=partial_expand,
+            offset=offset,
+            token_lora_mapping=slots,
+            group_list=group_list,
+            group_list_type=group_list_type,
+            combined_idx=combined_idx,
+        )
     reset_lora_indices(lora_context)
 
 
@@ -585,6 +492,7 @@ class AscendMoELoRAContext(MoELoRAContext):
     split_lora_indices: torch.Tensor | None = None
     permuted_lora_indices: torch.Tensor | None = None
     exchanged_lora_indices: torch.Tensor | None = None
+    combined_lora_idx_allgather: torch.Tensor | None = None
     ep_rank: int = 0
     dp_size: int = 1
 

@@ -34,7 +34,6 @@ from vllm_ascend import envs
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.lora.fused_moe import (
     _recover_moe_lora_routing_all2all,
-    _recover_moe_lora_routing_allgather,
     moe_lora_apply_w2,
     moe_lora_apply_w13,
 )
@@ -73,12 +72,19 @@ def _lora_overlap_eligible(lora_context, comm_type, num_tokens: int) -> str | No
     """Choose which LoRA operations to put on the auxiliary stream."""
     if not envs.VLLM_ASCEND_LORA_MOE_OVERLAP or comm_type != MoECommType.ALLGATHER:
         return None
-    if not getattr(lora_context.punica_wrapper, "_lora_custom_ops", True):
+    if not getattr(lora_context.punica_wrapper, "_lora_custom_ops", False):
         return None
     # Overlap vector LoRA work with the base matmuls. Keep LoRA grouped
     # matmul on the main stream, where it shares the cube cores.
-    for weights in (lora_context.w13_lora_a_stacked, lora_context.w2_lora_a_stacked):
-        rank, width = weights[0].shape[-2:]
+    if getattr(lora_context.punica_wrapper, "_use_torch_ops", False):
+        return None
+    for a, b in (
+        (lora_context.w13_lora_a_stacked, lora_context.w13_lora_b_stacked),
+        (lora_context.w2_lora_a_stacked, lora_context.w2_lora_b_stacked),
+    ):
+        if a[0].shape[1] != b[0].shape[1]:
+            return None
+        rank, width = a[0].shape[-2:]
         if torch.ops._C_ascend.lora_prefers_gmm(num_tokens, width, rank):
             return None
     if getattr(lora_context, "fully_sharded", False):
@@ -184,9 +190,15 @@ def _apply_moe_activation(
 
 
 def _fused_w13_epilogue_eligible(mlp_compute_input, lora_context, gate_up_out: torch.Tensor) -> bool:
-    if not getattr(lora_context.punica_wrapper, "_lora_custom_ops", True):
+    if not getattr(lora_context.punica_wrapper, "_lora_custom_ops", False):
         return False
     if mlp_compute_input.topk_scales is not None:
+        return False
+    if (
+        gate_up_out.ndim != 2
+        or not gate_up_out.is_contiguous()
+        or gate_up_out.dtype not in (torch.float16, torch.bfloat16)
+    ):
         return False
     width = gate_up_out.shape[-1]
     if not (0 < width <= 2 * _SWIGLU_MAX_HALF_WIDTH and width % (2 * _SWIGLU_HALF_WIDTH_ALIGNMENT) == 0):
@@ -204,6 +216,8 @@ def _fused_w13_epilogue_eligible(mlp_compute_input, lora_context, gate_up_out: t
 
 
 def _quantize_int8(hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm_ascend.device.device_op import DeviceOperator
+
     return DeviceOperator.npu_dynamic_quant(
         hidden_states=hidden_states,
         dynamic_scale=None,
@@ -354,7 +368,7 @@ def _apply_dynamic_int8_moe_lora(
     if hidden_states.shape[0] == 0:
         # An EP rank may receive no routed tokens. Keep participating in the
         # surrounding AlltoAll collectives, but avoid empty-tensor NPU kernels.
-        return hidden_states, None
+        return hidden_states, torch.npu.current_stream().record_event()
 
     from vllm_ascend.device.device_op import DeviceOperator
 
@@ -383,7 +397,9 @@ def _apply_dynamic_int8_moe_lora(
     input_dtype = hidden_states.dtype
     main = torch.npu.current_stream()
 
-    overlap_mode = _lora_overlap_eligible(lora_context, comm_type, hidden_states.shape[0])
+    overlap_mode = (
+        _lora_overlap_eligible(lora_context, comm_type, hidden_states.shape[0]) if group_list_type == 1 else None
+    )
     overlap = None
     if overlap_mode is not None:
         overlap = _OverlappedMoELoRA(mlp_compute_input, overlap_mode, main)
@@ -406,6 +422,7 @@ def _apply_dynamic_int8_moe_lora(
     if overlap is not None:
         delta13 = overlap.finish(w13, gate_up_out, hidden_states, *w13_lora)
     else:
+        lora_group_list = group_list
         if comm_type == MoECommType.ALLGATHER:
             from vllm_ascend.lora.fused_moe import _build_combined_lora_idx_allgather
 
@@ -413,6 +430,10 @@ def _apply_dynamic_int8_moe_lora(
                 lora_context, mlp_compute_input.expanded_row_idx, mlp_compute_input.topk_ids
             )
             lora_routing = None
+            if getattr(lora_context, "use_ep", False) and group_list_type == 1:
+                from vllm_ascend.lora.fused_moe import _pad_allgather_lora_groups
+
+                lora_group_list = _pad_allgather_lora_groups(group_list, hidden_states.shape[0])
         else:
             lora_routing = _recover_moe_lora_routing_all2all(lora_context, group_list=group_list)
         delta13 = moe_lora_apply_w13(
@@ -420,7 +441,7 @@ def _apply_dynamic_int8_moe_lora(
             gate_up_out=gate_up_out,
             hidden_states=hidden_states,
             lora_routing=lora_routing,
-            group_list=group_list,
+            group_list=lora_group_list,
             group_list_type=group_list_type,
         )
 
@@ -464,23 +485,11 @@ def _apply_dynamic_int8_moe_lora(
             down_out=down_out,
             silu_out=activated,
             lora_routing=lora_routing,
-            group_list=group_list,
+            group_list=lora_group_list,
             group_list_type=group_list_type,
         )
-        if hasattr(lora_context, "combined_lora_idx_allgather"):
-            del lora_context.combined_lora_idx_allgather
     return down_out, before_gmm2_evt
 
-
-# Re-exported for callers and tests that patch these names on this module.
-# Imported at the bottom (not top) because ops.fused_moe.token_dispatcher
-# imports this module at load time: a top-level import here would re-enter
-# the partially initialised lora.fused_moe via the ops package __init__.
-from vllm_ascend.lora.fused_moe import (  # noqa: E402
-    _recover_moe_lora_routing_all2all,
-    moe_lora_apply_w2,
-    moe_lora_apply_w13,
-)
 
 __all__ = [
     "quant_apply_mlp_with_moe_lora",

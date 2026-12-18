@@ -727,7 +727,7 @@ def test_lora_deferred_imports_usable_after_standalone_import_and_ops_init() -> 
             activation="silu",
             expanded_row_idx=torch.tensor([0, 1], dtype=torch.int32),
             topk_ids=torch.tensor([[0], [1]], dtype=torch.int32),
-            lora_context=SimpleNamespace(use_ep=False),
+            lora_context=SimpleNamespace(use_ep=False, punica_wrapper=SimpleNamespace()),
         )
         down_out = torch.randn(2, 4, dtype=torch.bfloat16)
         with (
@@ -751,10 +751,10 @@ def test_lora_deferred_imports_usable_after_standalone_import_and_ops_init() -> 
             ),
             patch.object(DeviceOperator, "npu_grouped_matmul_gmm2", return_value=down_out) as mock_gmm2,
             patch(
-                "vllm_ascend.lora.quant_moe._recover_moe_lora_routing_allgather",
-                return_value=(torch.tensor([0, 1]), torch.tensor([0, 1])),
+                "vllm_ascend.lora.fused_moe._build_combined_lora_idx_allgather",
+                return_value=torch.tensor([0, 1]),
             ),
-            patch("vllm_ascend.lora.quant_moe.moe_lora_apply_w13"),
+            patch("vllm_ascend.lora.quant_moe.moe_lora_apply_w13", return_value=None),
             patch("vllm_ascend.lora.quant_moe.moe_lora_apply_w2"),
         ):
             out, _ = lora_quant_moe.quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
@@ -843,10 +843,11 @@ def test_decode_metadata_refreshes_no_lora_with_real_mapping(index_mapping, lora
     assert wrapper.no_lora is expected_no_lora
 
 
-def _make_context(*, top_k, use_ep, local_num_experts, token_lora_indices):
+def _make_context(*, top_k, use_ep, local_num_experts, token_lora_indices, ep_rank=0):
     return SimpleNamespace(
         top_k=top_k,
         use_ep=use_ep,
+        ep_rank=ep_rank,
         local_num_experts=local_num_experts,
         punica_wrapper=SimpleNamespace(token_lora_indices=token_lora_indices),
     )
@@ -869,26 +870,8 @@ def _simulate_dispatch(topk_ids, first_expert, last_expert):
     return torch.tensor(dest, dtype=torch.int32), by_expert
 
 
-@pytest.fixture
-def ep_rank_patch(monkeypatch):
-    """Patch the lazy get_ep_group import target used by the recovery."""
-
-    def _patch(rank_in_group):
-        class _FakeGroup:
-            pass
-
-        fake = _FakeGroup()
-        fake.rank_in_group = rank_in_group
-
-        import vllm.distributed.parallel_state as ps
-
-        monkeypatch.setattr(ps, "get_ep_group", lambda: fake)
-
-    return _patch
-
-
 @pytest.mark.parametrize("num_ranks,seed", [(2, 0), (4, 0), (2, 1)])
-def test_ep_recovery_matches_bruteforce(num_ranks, seed, ep_rank_patch):
+def test_ep_recovery_matches_bruteforce(num_ranks, seed):
     torch.manual_seed(seed)
     num_tokens, top_k, experts_per_rank = 12, 2, 8
     num_experts = num_ranks * experts_per_rank
@@ -897,8 +880,8 @@ def test_ep_recovery_matches_bruteforce(num_ranks, seed, ep_rank_patch):
 
     for rank in range(num_ranks):
         first, last = rank * experts_per_rank, (rank + 1) * experts_per_rank
-        ep_rank_patch(rank)
         ctx = _make_context(
+            ep_rank=rank,
             top_k=top_k,
             use_ep=True,
             local_num_experts=experts_per_rank,
@@ -924,7 +907,7 @@ def test_ep_recovery_matches_bruteforce(num_ranks, seed, ep_rank_patch):
 
 
 @pytest.mark.parametrize("seed", [0, 1])
-def test_no_ep_recovery_is_legacy_equivalent(seed, ep_rank_patch):
+def test_no_ep_recovery_is_legacy_equivalent(seed):
     torch.manual_seed(seed)
     num_tokens, top_k, num_experts = 9, 2, 16
     topk_ids = torch.randint(0, num_experts, (num_tokens, top_k), dtype=torch.int64)
@@ -950,13 +933,13 @@ def test_no_ep_recovery_is_legacy_equivalent(seed, ep_rank_patch):
     assert len(order) == num_tokens * top_k
 
 
-def test_ep_all_rows_other_rank_stays_disabled(ep_rank_patch):
+def test_ep_all_rows_other_rank_stays_disabled():
     """Rank whose local range receives zero pairs must disable every row."""
     num_tokens, top_k = 6, 2
     topk_ids = torch.zeros((num_tokens, top_k), dtype=torch.int64)  # all expert 0
     token_lora_indices = torch.zeros((16,), dtype=torch.long)  # all lora slot 0
-    ep_rank_patch(3)  # rank 3 owns experts [24, 32): none active
     ctx = _make_context(
+        ep_rank=3,
         top_k=top_k,
         use_ep=True,
         local_num_experts=8,
@@ -969,7 +952,7 @@ def test_ep_all_rows_other_rank_stays_disabled(ep_rank_patch):
     assert torch.all(expert_per_row >= 0) and torch.all(expert_per_row < 8)
 
 
-def test_prefers_split_lora_indices_when_present(ep_rank_patch):
+def test_prefers_split_lora_indices_when_present():
     """With flash-comm off, prepare splits the batch per TP rank and stores
     the matching shard slots in split_lora_indices (padded with -1); the
     recovery must index those, not the global token_lora_indices."""
@@ -978,7 +961,6 @@ def test_prefers_split_lora_indices_when_present(ep_rank_patch):
     global_indices = torch.randint(0, 2, (32,), dtype=torch.long)
     # rank 1 shard: tokens 4..8 of the global batch, distinct slots
     shard_indices = torch.randint(0, 2, (num_tokens,), dtype=torch.long)
-    ep_rank_patch(0)
     ctx = _make_context(
         top_k=top_k,
         use_ep=False,
@@ -992,14 +974,14 @@ def test_prefers_split_lora_indices_when_present(ep_rank_patch):
         assert int(lora_per_row[row]) == int(shard_indices[p // top_k])
 
 
-def test_ep_with_split_indices_uses_shard_slots(ep_rank_patch):
+def test_ep_with_split_indices_uses_shard_slots():
     """EP + token-split prepare: shard slots still resolve per dispatched row,
     non-local rows disabled via -1."""
     num_tokens, top_k, experts_per_rank = 8, 2, 8
     topk_ids = torch.randint(0, 16, (num_tokens, top_k), dtype=torch.int64)
     shard_indices = torch.randint(0, 2, (num_tokens,), dtype=torch.long)
-    ep_rank_patch(1)
     ctx = _make_context(
+        ep_rank=1,
         top_k=top_k,
         use_ep=True,
         local_num_experts=experts_per_rank,
@@ -1017,9 +999,8 @@ def test_ep_with_split_indices_uses_shard_slots(ep_rank_patch):
         assert int(lora_per_row[row]) == -1
 
 
-def test_shapes_are_value_independent(ep_rank_patch):
+def test_shapes_are_value_independent():
     """Graph-capturability: outputs must depend only on input shapes."""
-    ep_rank_patch(0)
     token_lora_indices = torch.zeros((16,), dtype=torch.long)
     ctx = _make_context(
         top_k=2,
@@ -1049,7 +1030,7 @@ def _legacy_chain(ctx, dest, topk_ids):
 
 @pytest.mark.parametrize("num_ranks", [2, 4])
 @pytest.mark.parametrize("use_ep", [True, False])
-def test_merged_combined_idx_matches_legacy_chain(num_ranks, use_ep, ep_rank_patch):
+def test_merged_combined_idx_matches_legacy_chain(num_ranks, use_ep):
     # CPU mock test: check the merged-vs-legacy formula on the torch
     # reference implementation (_build_combined_lora_idx_allgather_torch);
     # bit-equality of the in-tree op against the reference is covered by
@@ -1060,7 +1041,6 @@ def test_merged_combined_idx_matches_legacy_chain(num_ranks, use_ep, ep_rank_pat
     experts_per_rank = 8
     num_experts = num_ranks * experts_per_rank
     rank = 1 if use_ep else 0
-    ep_rank_patch(rank)
     num_tokens, top_k = 24, 2
     topk_ids = torch.randint(0, num_experts, (num_tokens, top_k), dtype=torch.int64)
     token_lora_indices = torch.randint(-1, 2, (64,), dtype=torch.long)
@@ -1070,6 +1050,7 @@ def test_merged_combined_idx_matches_legacy_chain(num_ranks, use_ep, ep_rank_pat
 
     first, last = rank * experts_per_rank, (rank + 1) * experts_per_rank
     ctx = _make_context(
+        ep_rank=rank,
         top_k=top_k,
         use_ep=use_ep,
         local_num_experts=experts_per_rank,

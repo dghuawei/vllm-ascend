@@ -112,7 +112,7 @@ private:
         AscendC::LocalTensor<float> up = upBuffer_.Get<float>();
         AscendC::LocalTensor<float> activated = actBuffer_.Get<float>();
         AscendC::LocalTensor<float> maxs = maxBuffer_.Get<float>();
-      
+
         AscendC::LocalTensor<scalar_t> gateUpLocal = inQueueGateUp_.DeQue<scalar_t>();
 
         // unstack (gate,up) into two distinct buffers, widen to fp32
@@ -152,14 +152,14 @@ private:
         // swiglu
         AscendC::SwiGLU<float, false>(activated, up, gate, SWIGLU_BETA, numElements);
         AscendC::PipeBarrier<PIPE_V>();
-        
+
         // prepare bf_16 activations for W2 lora shink
         // TODO: check how quality degrades if we use quantized inputs instead
         AscendC::LocalTensor<scalar_t> actLocal = outQueueAct_.AllocTensor<scalar_t>();
         Cast(actLocal, activated, AscendC::RoundMode::CAST_RINT, numElements);
         AscendC::PipeBarrier<PIPE_V>();
         outQueueAct_.EnQue(actLocal);
-        
+
         // reuse gate buffer as tmp for abs values
         Abs(gate, activated, numElements);
         AscendC::PipeBarrier<PIPE_V>();
@@ -175,7 +175,7 @@ private:
                 (int32_t)reduceFull_,      // repeatTime: W / 64
                 1,                         // dstRepStride: elements, we want contiguous output
                 1,                         // srcBlkStride: blocks, stride between blocks in repeat
-                (int32_t)UB_BLOCK_FLOATS,  // srcRepStride: elements, stride inside each block  
+                (int32_t)UB_BLOCK_FLOATS,  // srcRepStride: elements, stride inside each block
                 AscendC::ReduceOrder::ORDER_ONLY_VALUE // don't return argmax
             );
             // mask is set per-repeat, so we need to operate the last w%64  in additional call with different mask
@@ -194,7 +194,7 @@ private:
             }
         AscendC::PipeBarrier<PIPE_V>();
 
-        // pass 2: partials -> one contiguous maximum per row. 
+        // pass 2: partials -> one contiguous maximum per row.
         // TODO: for support W > 64 * 64, replace two passes with a cycle log64(W)
         AscendC::WholeReduceMax<float>(
             rowMax, maxs, (int32_t)reducePartials_,
@@ -205,21 +205,21 @@ private:
             AscendC::ReduceOrder::ORDER_ONLY_VALUE
         );
         AscendC::PipeBarrier<PIPE_V>();
-        
+
         // maxs -> scales
         AscendC::LocalTensor<float> scaleLocal = outQueueScale_.AllocTensor<float>();
         Muls(scaleLocal, rowMax, 1.0f / INT8_MAX_VALUE, numRows);
         AscendC::PipeBarrier<PIPE_V>();
         outQueueScale_.EnQue(scaleLocal);
-        
+
         // precumpute 127.0f / max per-row
         AscendC::LocalTensor<float> recip = recipBuffer_.Get<float>();
         AscendC::LocalTensor<float> ones = constBuffer_.Get<float>();
-        Duplicate(ones, INT8_MAX_VALUE, (int32_t)numRows); 
+        Duplicate(ones, INT8_MAX_VALUE, (int32_t)numRows);
         AscendC::PipeBarrier<PIPE_V>();
         Div(recip, ones, rowMax, numRows);
         AscendC::PipeBarrier<PIPE_V>();
-        
+
         // repeats values into blocks (1, 2, 3) -> [1] * 8 + [2] * 8 + [3] * 8
         // needed to feed stride=0 matmul later, reuses maxs buffer
         AscendC::Brcb(
@@ -232,9 +232,9 @@ private:
             )
         );
         AscendC::PipeBarrier<PIPE_V>();
-        
+
         // scaling activations
-        
+
         // set 0-strides to broadcast scales to row elements
         AscendC::BinaryRepeatParams bcast(
             1,                // dstBlkStride:  blocks contiguous within a repeat

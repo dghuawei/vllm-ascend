@@ -54,7 +54,7 @@ ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/*.cpp)
 
 if(NOT SOC_VERSION MATCHES "^ascend910b")
     list(REMOVE_ITEM KERNEL_FILES
-        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/add_lora_fused.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/add_lora.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/combined_lora_idx_allgather.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/lora_add_swiglu_quant_fused.cpp")
 endif()

@@ -421,7 +421,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
     draft_id_to_target_id = None
     # Extend the target's checkpoint mapping with the DSpark-specific rename,
     # e.g. mtp.0.ffn.experts.7.w1.weight -> model.mtp.0.mlp.experts.7.gate_proj.weight.
-    hf_to_vllm_mapper = AscendDeepseekV4ForCausalLM.hf_to_vllm_mapper | WeightsMapper(
+    checkpoint_weights_mapper = AscendDeepseekV4ForCausalLM.hf_to_vllm_mapper | WeightsMapper(
         orig_to_new_substr={".gate.bias": ".gate.e_score_correction_bias"}
     )
 
@@ -439,7 +439,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
     # keys mapped through it would match no wrapped module and LoRA would
     # silently no-op. The draft model is never LoRA-wrapped; the LoRA worker
     # manager reads the target model's mapper.
-    quant_weights_mapper = WeightsMapper(
+    hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_substr={
             ".w1.": ".gate_proj.",
             ".w2.": ".down_proj.",
@@ -736,4 +736,4 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
 
         # The remaining checkpoint renames (w1/w3/w2, attn/ffn, norm, .scale,
         # .gate.bias) live in this drafter's mapper.
-        return self.hf_to_vllm_mapper._map_name(name)
+        return self.checkpoint_weights_mapper._map_name(name)

@@ -251,7 +251,7 @@ def test_is_decode_only_node_false_without_recompute_scheduler(monkeypatch):
     assert afc._is_decode_only_node(vllm_config) is False
 
 
-@pytest.mark.parametrize("device_type", [AscendDeviceType.A3, AscendDeviceType.A5])
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
 def test_lora_ep_only_switches_to_allgather_for_full_batches(monkeypatch, device_type):
     _patch_select_moe_comm_method_deps(monkeypatch, device_type=device_type, ep_world_size=2)
     capturing = False

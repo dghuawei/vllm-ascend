@@ -146,7 +146,7 @@ COMBINED_LORA_IDX_FINALIZE_DECLARE(int64_t, int64_t, i64_i64)
 namespace vllm_ascend {
 
 // Host-side grid planning: one unit per CLI_BLOCK rows, units spread over
-// the AIVs (mirrors add_lora_fused).
+// the AIVs (mirrors add_lora).
 extern void combined_lora_idx_allgather_finalize_impl(void *stream, void *dest, void *topk,
                                             void *lora_indices, void *adapter_enabled,
                                             void *inv, void *out, uint32_t num_pairs,

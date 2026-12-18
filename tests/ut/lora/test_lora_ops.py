@@ -20,7 +20,6 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 import vllm  # noqa: F401
-import vllm_ascend.vllm_ascend_C  # noqa: F401  (registers torch.ops._C_ascend)
 
 import vllm_ascend.lora.punica_npu as punica_mod
 from vllm_ascend.lora import lora_ops
@@ -31,8 +30,12 @@ from vllm_ascend.lora.fused_moe import (
 )
 from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
 
-_HAS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
-npu_only = pytest.mark.skipif(not _HAS_NPU, reason="fused add_lora requires an NPU")
+_HAS_NPU = (
+    hasattr(torch, "npu")
+    and torch.npu.is_available() is True
+    and hasattr(torch.ops._C_ascend, "set_lora_gmm_work_threshold")
+)
+npu_only = pytest.mark.skipif(not _HAS_NPU, reason="add_lora requires an NPU")
 DEV = "npu:0"
 
 
@@ -205,7 +208,9 @@ def test_lora_linear_skips_when_wrapper_no_lora(single_lora_slot: bool) -> None:
         torch.testing.assert_close(y, expected, rtol=0, atol=0)
     finally:
         lora_ops._LORA_WRAPPERS.pop(wrapper_id, None)
-# Fused add_lora kernel numeric tests (csrc/kernels/add_lora_fused.cpp),
+
+
+# add_lora kernel numeric tests (csrc/kernels/add_lora.cpp),
 # reached through add_shrink/add_expand -> torch.ops._C_ascend.
 # add_lora_dense_shrink/add_lora_dense_expand. Contract: R in {8, 16, 32, 64};
 # H1/h2/yWidth multiples of 16; <= 4 slices; offset_start == 0; -1 = no
@@ -292,7 +297,7 @@ def _reference(y0, x, a, b, mapping, h2s, scale, add_inputs, offset=0):
 def _apply(y, x, a, b, mapping, h2s, *, scale=1.0, add_inputs=True, offset_start=0):
     wrapper = _make_wrapper()
     wrapper.token_lora_indices = mapping
-    wrapper.add_lora(
+    wrapper.add_lora_dense(
         y,
         x,
         tuple(a),
@@ -523,7 +528,7 @@ def _make_context(rows, seed=0, stale_idx=None):
     stacks_w13 = (torch.zeros(W, E, R, H), torch.zeros(W, E, 2 * INTER, R))
     stacks_w2 = (torch.zeros(W, E, R, INTER), torch.zeros(W, E, H, R))
     ctx = SimpleNamespace(
-        punica_wrapper=Mock(),
+        punica_wrapper=Mock(_lora_custom_ops=True),
         adapter_enabled=torch.ones(W + 1, dtype=torch.int32),
         w13_lora_a_stacked=stacks_w13,
         w13_lora_b_stacked=(stacks_w13[1],),
@@ -617,6 +622,7 @@ def test_reset_clears_combined_field():
         (12, False, -1, True),  # no active pairs at all
     ],
 )
+@npu_only
 def test_combined_idx_kernel_matches_torch_chain(tokens, pad_lora, disable_slot, all_inactive):
     """The kernel path must be bitwise-identical to the torch reference chain."""
     from vllm_ascend.lora.fused_moe import (
@@ -646,7 +652,7 @@ def test_combined_idx_kernel_matches_torch_chain(tokens, pad_lora, disable_slot,
     def make_ctx():
         return SimpleNamespace(
             top_k=top_k,
-            punica_wrapper=SimpleNamespace(token_lora_indices=lora),
+            punica_wrapper=SimpleNamespace(token_lora_indices=lora, _lora_custom_ops=True),
             split_lora_indices=None,
             use_ep=False,
             local_num_experts=num_local,
@@ -663,6 +669,7 @@ def test_combined_idx_kernel_matches_torch_chain(tokens, pad_lora, disable_slot,
 
 
 @pytest.mark.parametrize("rows", [8, 64])
+@npu_only
 def test_numeric_pair_matches_reference(rows):
     """End-to-end w13+w2 through the shared index on NPU vs einsum."""
     from vllm_ascend.lora.punica_npu import PunicaWrapperNPU

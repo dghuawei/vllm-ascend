@@ -71,7 +71,7 @@ void add_lora_dense_shrink_meta(at::Tensor y, at::Tensor x, std::vector<at::Tens
 
 void add_lora_dense_expand_meta(at::Tensor out, at::Tensor y, std::vector<at::Tensor> lora_b,
                                 at::Tensor lora_indices, at::Tensor seq_len,
-                                at::Tensor token_lora_indices, std::vector<int64_t> output_slices,
+                                at::Tensor token_lora_indices, std::vector<int64_t> output_slices,  // symbolic-meta-ok: schema argument
                                 int64_t offset_start, bool add_inputs,
                                 at::Tensor no_lora, int64_t group_list_type = 1) {}
 
@@ -84,7 +84,7 @@ std::tuple<std::vector<at::Tensor>, bool> add_lora_moe_shrink_meta(
 
 void add_lora_moe_expand_meta(at::Tensor y, std::vector<at::Tensor> buffers,
                               std::vector<at::Tensor> lora_b, at::Tensor combined_idx,
-                              at::Tensor group_list, std::vector<int64_t> output_slices,
+                              at::Tensor group_list, std::vector<int64_t> output_slices,  // symbolic-meta-ok: schema argument
                               int64_t offset_start, bool add_inputs, bool used_gmm,
                               at::Tensor no_lora, int64_t group_list_type = 1) {}
 
@@ -98,9 +98,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> lora_add_swiglu_quant_fused_meta(
     // sym-safe: dynamo traces a dynamic token count through here
     auto batch = gate_up.sym_size(0);
     auto width = gate_up.sym_size(1) / 2;
-    return {at::empty_symint({batch, width}, gate_up.options()),
-            at::empty_symint({batch, width}, gate_up.options().dtype(at::kChar)),
-            at::empty_symint({batch}, gate_up.options().dtype(at::kFloat))};
+    return {at::empty_symint(c10::SymDimVector{batch, width}, gate_up.options()),
+            at::empty_symint(c10::SymDimVector{batch, width}, gate_up.options().dtype(at::kChar)),
+            at::empty_symint(c10::SymDimVector{batch}, gate_up.options().dtype(at::kFloat))};
 }
 
 at::Tensor build_combined_lora_idx_allgather_meta(at::Tensor dest, at::Tensor topk_ids,
@@ -109,7 +109,7 @@ at::Tensor build_combined_lora_idx_allgather_meta(at::Tensor dest, at::Tensor to
                                         int64_t top_k)
 {
     // sym-safe numel: dynamo traces dynamic shapes through here
-    return at::empty_symint({dest.sym_numel()}, dest.options().dtype(at::kLong));
+    return at::empty_symint(c10::SymDimVector{dest.sym_numel()}, dest.options().dtype(at::kLong));
 }
 
 

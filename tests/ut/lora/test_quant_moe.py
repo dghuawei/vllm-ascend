@@ -1,14 +1,15 @@
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
 import torch_npu  # noqa: F401 -- registers torch.npu
-import vllm_ascend.vllm_ascend_C  # noqa: F401
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.lora import quant_moe
 from vllm_ascend.lora.punica_npu import (
     PunicaWrapperNPU,
     build_combined_lora_idx_allgather,
@@ -27,7 +28,11 @@ from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
 from vllm_ascend.quantization.quant_type import QuantType
 
-_HAS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
+_HAS_NPU = (
+    hasattr(torch, "npu")
+    and torch.npu.is_available() is True
+    and hasattr(torch.ops._C_ascend, "set_lora_gmm_work_threshold")
+)
 npu_only = pytest.mark.skipif(not _HAS_NPU, reason="lora_add_swiglu_quant_fused requires an NPU")
 DEV = "npu:0"
 
@@ -55,9 +60,11 @@ def _make_input(**overrides) -> MoEMlpComputeInput:
         lora_context=SimpleNamespace(
             use_ep=False,
             top_k=2,
-            punica_wrapper=SimpleNamespace(token_lora_indices=torch.zeros(64, dtype=torch.long)),
+            punica_wrapper=Mock(_lora_custom_ops=False, token_lora_indices=torch.zeros(64, dtype=torch.long)),
             adapter_enabled=torch.ones(3, dtype=torch.int32),
             w13_lora_a_stacked=(torch.empty(2, 8, 4, 32),),
+            w2_lora_a_stacked=(torch.empty(2, 8, 4, 16),),
+            w2_lora_b_stacked=(torch.empty(2, 8, 32, 4),),
         ),
     )
     values.update(overrides)
@@ -77,9 +84,11 @@ def _make_input(**overrides) -> MoEMlpComputeInput:
                     use_ep=True,
                     top_k=2,
                     local_num_experts=8,
-                    punica_wrapper=SimpleNamespace(token_lora_indices=torch.zeros(64, dtype=torch.long)),
+                    punica_wrapper=Mock(_lora_custom_ops=False, token_lora_indices=torch.zeros(64, dtype=torch.long)),
                     adapter_enabled=torch.ones(3, dtype=torch.int32),
                     w13_lora_a_stacked=(torch.empty(2, 8, 4, 32),),
+                    w2_lora_a_stacked=(torch.empty(2, 8, 4, 16),),
+                    w2_lora_b_stacked=(torch.empty(2, 8, 32, 4),),
                 ),
             ),
         ),
@@ -103,7 +112,7 @@ def test_dynamic_int8_lora_injects_at_float_boundaries(comm_type, mlp_input, mon
     with (
         patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx,
         patch(
-            f"{QUANT_MOE}.DeviceOperator.npu_dynamic_quant",
+            "vllm_ascend.device.device_op.DeviceOperator.npu_dynamic_quant",
             side_effect=[(quantized_input, input_scale), (quantized_activated, activated_scale)],
         ) as dynamic_quant,
         patch(
@@ -118,8 +127,8 @@ def test_dynamic_int8_lora_injects_at_float_boundaries(comm_type, mlp_input, mon
             return_value=routing[0],
         ) as build_combined,
         patch(f"{QUANT_MOE}._recover_moe_lora_routing_all2all", return_value=routing) as recover_all2all,
-        patch(f"{QUANT_MOE}.moe_lora_apply_w13") as apply_w13,
-        patch(f"{QUANT_MOE}.moe_lora_apply_w2") as apply_w2,
+        patch(f"{QUANT_MOE}.moe_lora_apply_w13", return_value=None) as apply_w13,
+        patch(f"{QUANT_MOE}.moe_lora_apply_w2", wraps=quant_moe.moe_lora_apply_w2) as apply_w2,
         patch("torch.npu.current_stream", return_value=stream),
     ):
         extra_ctx.moe_comm_type = comm_type
@@ -198,7 +207,7 @@ def test_dynamic_int8_lora_reads_weights_from_layer_via_quant_method(monkeypatch
         patch(f"{QUANT_MOE}._apply_moe_activation", return_value=activated),
         patch.object(DeviceOperator, "npu_grouped_matmul_gmm2", return_value=down_out),
         patch("vllm_ascend.lora.fused_moe._build_combined_lora_idx_allgather", return_value=torch.tensor([0, 1])),
-        patch(f"{QUANT_MOE}.moe_lora_apply_w13") as apply_w13,
+        patch(f"{QUANT_MOE}.moe_lora_apply_w13", return_value=None) as apply_w13,
         patch(f"{QUANT_MOE}.moe_lora_apply_w2") as apply_w2,
         patch(f"{QUANT_MOE}.torch.npu.current_stream", return_value=stream),
     ):
@@ -236,6 +245,7 @@ def test_dynamic_int8_lora_rejects_unsupported_modes(comm_type, enable_eplb, mes
 
 
 def test_dynamic_int8_all2all_lora_handles_empty_ep_rank() -> None:
+    stream = Mock()
     mlp_input = _make_input(
         hidden_states=torch.empty(0, 4, dtype=torch.bfloat16),
         group_list=torch.zeros(2, dtype=torch.int64),
@@ -253,7 +263,8 @@ def test_dynamic_int8_all2all_lora_handles_empty_ep_rank() -> None:
         output, output_event = quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
 
     assert output is mlp_input.hidden_states
-    assert output_event is None
+    assert output_event is stream.record_event.return_value
+    stream.record_event.assert_called_once_with()
     dynamic_quant.assert_not_called()
 
 
@@ -304,6 +315,17 @@ def test_dynamic_int8_lora_requires_allgather_routing_metadata() -> None:
     with patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx:
         extra_ctx.moe_comm_type = MoECommType.ALLGATHER
         with pytest.raises(AssertionError, match="expanded_row_idx"):
+            quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
+
+
+def test_dynamic_int8_lora_rejects_quantized_routed_activations() -> None:
+    mlp_input = _make_input(
+        hidden_states=torch.ones(2, 4, dtype=torch.int8),
+        dynamic_scale=torch.ones(2),
+    )
+    with patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx:
+        extra_ctx.moe_comm_type = MoECommType.ALLGATHER
+        with pytest.raises(AssertionError, match="BF16/FP16"):
             quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
 
 
@@ -360,7 +382,7 @@ def test_dynamic_int8_lora_applies_topk_scales_before_down_proj(monkeypatch) -> 
         patch(f"{QUANT_MOE}._apply_moe_activation", return_value=activated),
         patch.object(DeviceOperator, "npu_grouped_matmul_gmm2", return_value=torch.randn(2, 4)),
         patch("vllm_ascend.lora.fused_moe._build_combined_lora_idx_allgather", return_value=torch.tensor([0, 1])),
-        patch(f"{QUANT_MOE}.moe_lora_apply_w13"),
+        patch(f"{QUANT_MOE}.moe_lora_apply_w13", return_value=None),
         patch(f"{QUANT_MOE}.moe_lora_apply_w2"),
         patch(f"{QUANT_MOE}.torch.npu.current_stream", return_value=stream),
     ):
@@ -410,14 +432,13 @@ def test_mc2_comm_type_is_unsupported() -> None:
     [
         (True, True),
         (False, False),
-        ("absent", True),
+        ("absent", False),
     ],
 )
 def test_fused_w13_epilogue_eligibility_follows_custom_ops(custom_ops, expected) -> None:
     """The swiglu-quant fusion must track the wrapper's fused-op support.
 
-    The "absent" case covers wrappers created before the flag existed
-    (the lookup defaults to True).
+    Wrappers without the capability flag use the ordinary activation path.
     """
     if custom_ops == "absent":
         wrapper = SimpleNamespace()
@@ -503,6 +524,7 @@ def _run(wrapper, x, a_stack, b_stack, mapping, enabled, eids, y):
 
 @pytest.mark.parametrize("rows", [8, 256])
 @pytest.mark.parametrize("rank", [16, 8])
+@npu_only
 def test_fused_matches_reference(rows, rank):
     """The fused op vs the fp32 einsum reference on w13 and w2 stacks
     (rank 16 natively, rank 8 through the narrow reduce branch)."""
@@ -537,6 +559,7 @@ def _pad_stacks_to_r16(a_stack, b_stack):
     return a16, b16
 
 
+@npu_only
 def test_r8_native_matches_padded_r16():
     """Native R=8 run vs the same weights zero-padded to R=16 (what serving
     with --max-lora-rank 16 does today): identical math — the padded lanes
@@ -553,6 +576,7 @@ def test_r8_native_matches_padded_r16():
     assert (y8.float() - y16.float()).abs().max().item() < 1e-2
 
 
+@npu_only
 def test_r8_remainder_edges():
     """Slice widths that are not multiples of the R=8 W-tile quantum (1024
     outputs): exercises expand's remainder tile and chunk/slice-boundary
@@ -573,6 +597,7 @@ def test_r8_remainder_edges():
     assert (y.float() - ref).abs().max().item() < 3e-2
 
 
+@npu_only
 def test_no_adapter_rows_untouched():
     wrapper = _make_wrapper()
     rows = 32
@@ -583,6 +608,7 @@ def test_no_adapter_rows_untouched():
     assert torch.equal(y, ref.bfloat16()) or (y.float() - ref).abs().max().item() < 1e-6
 
 
+@npu_only
 def test_large_rows_falls_back_inside_op():
     """rows > decode cap: the op's internal bgmv-pair fallback must still be
     correct (same math as the legacy loop)."""
@@ -595,6 +621,7 @@ def test_large_rows_falls_back_inside_op():
 
 
 @pytest.mark.parametrize("rows,rank", [(8, 16), (288, 8)])
+@npu_only
 def test_overwrite_delta_matches_inplace(rows, rank):
     """overwrite=True (aux-stream delta-buffer mode) must produce a delta
     that, once added to the base output, equals the in-place apply."""
@@ -930,13 +957,13 @@ def _fake_grouped_matmul_gmm2(
 
 
 def _make_overlap_weights():
-    w1 = (torch.randn(OV_E, 2 * OV_I, OV_K, device=DEV) * 0.05).to(torch.int8)
-    w2 = (torch.randn(OV_E, OV_H, OV_I, device=DEV) * 0.05).to(torch.int8)
+    w1 = torch.randint(-4, 5, (OV_E, 2 * OV_I, OV_K), device=DEV, dtype=torch.int8)
+    w2 = torch.randint(-4, 5, (OV_E, OV_H, OV_I), device=DEV, dtype=torch.int8)
     return MoEWeights(
         w1=[w1],
         w2=[w2],
-        w1_scale=[torch.rand(OV_E, 2 * OV_I, device=DEV)],
-        w2_scale=[torch.rand(OV_E, OV_H, device=DEV)],
+        w1_scale=[torch.rand(OV_E, 2 * OV_I, device=DEV) * 0.02],
+        w2_scale=[torch.rand(OV_E, OV_H, device=DEV) * 0.02],
     )
 
 
@@ -983,7 +1010,7 @@ def _make_overlap_input(lora_context, weights, topk_scales) -> MoEMlpComputeInpu
     )
 
 
-def _run_w8a8_lora_path(mlp_input) -> tuple[torch.Tensor, str | None]:
+def _run_w8a8_lora_path(mlp_input, comm_type=MoECommType.ALLGATHER) -> tuple[torch.Tensor, str | None]:
     chosen: dict = {}
 
     def _eligible_spy(*args, **kwargs):
@@ -994,19 +1021,25 @@ def _run_w8a8_lora_path(mlp_input) -> tuple[torch.Tensor, str | None]:
         patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx,
         patch(f"{QUANT_MOE}.get_current_vllm_config_or_none", return_value=None),
         patch(f"{QUANT_MOE}.torch_npu.npu_grouped_matmul", _fake_grouped_matmul),
-        patch(f"{QUANT_MOE}.DeviceOperator.npu_grouped_matmul_gmm2", _fake_grouped_matmul_gmm2),
+        patch("vllm_ascend.device.device_op.DeviceOperator.npu_grouped_matmul_gmm2", _fake_grouped_matmul_gmm2),
         patch(f"{QUANT_MOE}._lora_overlap_eligible", _eligible_spy),
         patch("vllm_ascend.lora.punica_npu.get_tensor_model_parallel_world_size", return_value=1),
     ):
-        extra_ctx.moe_comm_type = MoECommType.ALLGATHER
+        extra_ctx.moe_comm_type = comm_type
         out, _ = quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
     torch.npu.synchronize()
     return out, chosen["variant"]
 
 
+@pytest.fixture
+def native_lora_overlap_dispatch():
+    torch.ops._C_ascend.set_lora_gmm_work_threshold(128 * 1024 * 1024)
+    torch.ops._C_ascend.set_lora_fast_kernel_enabled(True)
+
+
 @pytest.mark.parametrize("with_topk_scales", [False, True])
 @npu_only
-def test_overlap_variants_match_sequential_path(monkeypatch, with_topk_scales) -> None:
+def test_overlap_variants_match_sequential_path(monkeypatch, with_topk_scales, native_lora_overlap_dispatch) -> None:
     """The shrink_and_expand and shrink_only overlap modes must match the
     sequential path.
 
@@ -1021,12 +1054,37 @@ def test_overlap_variants_match_sequential_path(monkeypatch, with_topk_scales) -
     weights = _make_overlap_weights()
 
     for fully_sharded, variant in ((False, "shrink_and_expand"), (True, "shrink_only")):
+        ctx = _make_overlap_context(fully_sharded)
+        mlp_input = _make_overlap_input(ctx, weights, topk_scales)
         outs = {}
         for overlap in (0, 1):
-            ctx = _make_overlap_context(fully_sharded)
-            mlp_input = _make_overlap_input(ctx, weights, topk_scales)
             monkeypatch.setattr(envs, "VLLM_ASCEND_LORA_MOE_OVERLAP", overlap)
             outs[overlap], chosen = _run_w8a8_lora_path(mlp_input)
             assert chosen == (variant if overlap else None), chosen
         err = (outs[0].float() - outs[1].float()).abs().max().item()
         assert err < 2e-2, f"{variant} overlap vs sequential: max_err={err}"
+
+
+@npu_only
+def test_w8a8_ep_alltoall_matches_allgather_on_a2(monkeypatch, native_lora_overlap_dispatch) -> None:
+    """Run native LoRA on the same rank-local rows from both EP layouts."""
+    from vllm_ascend import envs
+
+    ctx = _make_overlap_context(fully_sharded=False)
+    ctx.use_ep = True
+    ctx.ep_rank = 1
+    ctx.dp_size = 1
+    ctx.local_num_experts = OV_E
+    slots = ctx.punica_wrapper.token_lora_indices.clone()
+    mlp_input = _make_overlap_input(ctx, _make_overlap_weights(), None)
+    mlp_input = replace(mlp_input, topk_ids=mlp_input.topk_ids + OV_E)
+    monkeypatch.setattr(envs, "VLLM_ASCEND_LORA_MOE_OVERLAP", 0)
+    gathered, overlap = _run_w8a8_lora_path(mlp_input)
+    assert overlap is None
+
+    ctx.exchanged_lora_indices = slots
+    exchanged, overlap = _run_w8a8_lora_path(
+        replace(mlp_input, expanded_row_idx=None, topk_ids=None), MoECommType.ALLTOALL
+    )
+    assert overlap is None
+    torch.testing.assert_close(exchanged, gathered, rtol=0, atol=0)

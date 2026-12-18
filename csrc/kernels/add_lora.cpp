@@ -177,7 +177,7 @@ private:
                     DataCopy(wLocal, wa_[s][aBase + (int64_t)rb * H1_], sub * n);
                 } else {
                     // we are copying 4 rows, but each rows is longer than TILE_H
-                    // TODO: replace it with 1 strided datacopy 
+                    // TODO: replace it with 1 strided datacopy
                     for (uint32_t i = 0; i < sub; ++i)
                         DataCopy(wLocal[i * n], wa_[s][aBase + (int64_t)(rb + i) * H1_ + h0], n);
                 }
@@ -572,7 +572,7 @@ static inline AddLoraGrid PlanGrid(uint32_t units, uint32_t aivNum)
 
 
 // shrink: (slice, token, rank-group) units; rank groups sized to fill the
-// machine at small B 
+// machine at small B
 extern void lora_shrink_impl(AscendType type, void *stream, void *x,
                              void *const *wa, void *indices, void *z_ws,
                              uint32_t batch, uint32_t H1, uint32_t R,
