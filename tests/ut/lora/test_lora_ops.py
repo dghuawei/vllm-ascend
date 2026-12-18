@@ -32,7 +32,7 @@ from vllm_ascend.lora.fused_moe import (
 from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
 
 _HAS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
-npu_only = pytest.mark.skipif(not _HAS_NPU, reason="fused add_lora requires an NPU")
+npu_only = pytest.mark.skipif(not _HAS_NPU, reason="add_lora requires an NPU")
 DEV = "npu:0"
 
 
@@ -127,7 +127,7 @@ def test_sgmv_wrappers_drop_unused_batch_metadata() -> None:
     assert expand.call_args_list[1].args == (inputs, b_weights, indices, seq_len, expand_out, 8, 16)
 
 
-# Fused add_lora kernel numeric tests (csrc/kernels/add_lora_fused.cpp),
+# add_lora kernel numeric tests (csrc/kernels/add_lora.cpp),
 # reached through add_shrink/add_expand -> torch.ops._C_ascend.
 # add_lora_dense_shrink/add_lora_dense_expand. Contract: R in {8, 16, 32, 64};
 # H1/h2/yWidth multiples of 16; <= 4 slices; offset_start == 0; -1 = no
@@ -214,7 +214,7 @@ def _reference(y0, x, a, b, mapping, h2s, scale, add_inputs, offset=0):
 def _apply(y, x, a, b, mapping, h2s, *, scale=1.0, add_inputs=True, offset_start=0):
     wrapper = _make_wrapper()
     wrapper.token_lora_indices = mapping
-    wrapper.add_lora(
+    wrapper.add_lora_dense(
         y,
         x,
         tuple(a),

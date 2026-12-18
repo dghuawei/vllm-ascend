@@ -106,7 +106,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         # PunicaWrapperBase computes this only for prefill. Decode must also
         # choose between the active-LoRA and base-only quantized MoE paths.
         self.no_lora = not any(lora_id > 0 for lora_id in mapping.index_mapping)
-        # The fused add_lora ops consume the prefill metadata on every batch,
+        # The add_lora ops consume the prefill metadata on every batch,
         # so prepare it for decode batches too.
         self._update_prefill_metadata(self.token_lora_indices)
         self._no_lora_cpu.fill_(self.no_lora)
@@ -352,7 +352,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         else:
             self.sgmv_expand(x, lora_b_stacked, y, *self.prefill_metadata, add_inputs)
 
-    def add_lora(
+    def add_lora_dense(
         self,
         y: torch.Tensor,
         x: torch.Tensor,
@@ -469,7 +469,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
         rank = lora_b[0].size(-1)
         if self._lora_custom_ops and rank < 128:
-            self.add_lora(y, x, lora_a, lora_b, scale, slices)
+            self.add_lora_dense(y, x, lora_a, lora_b, scale, slices)
             return
         buffer = self._get_shrink_buffer(len(slices), x.size(0), rank, x.device)
         self.add_shrink(buffer, x, lora_a, scale)

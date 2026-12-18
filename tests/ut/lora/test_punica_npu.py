@@ -411,7 +411,7 @@ def test_add_lora_embedding_skips_when_no_lora() -> None:
     wrapper.bgmv_expand.assert_not_called()
 
 
-def test_add_lora_calls_fused_dense_ops_once() -> None:
+def test_add_lora_dense_calls_dense_ops_once() -> None:
     wrapper = _make_wrapper(is_prefill=False)
     y = torch.zeros(2, 12)
     x = torch.ones(2, 8)
@@ -421,7 +421,7 @@ def test_add_lora_calls_fused_dense_ops_once() -> None:
         patch("torch.ops._C_ascend.add_lora_dense_shrink") as shrink,
         patch("torch.ops._C_ascend.add_lora_dense_expand") as expand,
     ):
-        wrapper.add_lora(y, x, a, b, 0.25, (4, 8))
+        wrapper.add_lora_dense(y, x, a, b, 0.25, (4, 8))
     shrink.assert_called_once()
     expand.assert_called_once()
     # add_lora_dense_shrink(buf, x, lora_a, lora_indices, seq_len, token_lora_indices, scale, no_lora)
@@ -449,8 +449,8 @@ def test_add_lora_linear_calls_shrink_and_expand() -> None:
     expand.assert_called_once()
 
 
-def test_add_lora_linear_allocates_fp32_buffer_via_add_lora() -> None:
-    """The fused route hands add_lora_dense_shrink an fp32 buffer of
+def test_add_lora_linear_allocates_fp32_buffer_via_add_lora_dense() -> None:
+    """add_lora_dense hands add_lora_dense_shrink an fp32 buffer of
     [n_slices, T, rank]."""
     wrapper = _make_wrapper()
     x = torch.ones(3, 8)
@@ -867,9 +867,9 @@ def test_phase_split_matches_full(gmm: bool, w13: bool) -> None:
     )
 
 
-# Fused-kernel vs torch-native fallback parity: the fallback routes
+# Ascend-kernel vs torch-native fallback parity: the fallback routes
 # (_lora_custom_ops=False, the 310P binding) must produce the same LoRA
-# delta as the fused Ascend kernels on the same inputs.
+# delta as the Ascend add_lora kernels on the same inputs.
 
 
 def _make_parity_wrapper(
