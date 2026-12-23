@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#ifndef ASCEND_PLATFORM_310P
 #include <cstdio>
 #include <cstdlib>
 
@@ -115,7 +116,6 @@ private:
 
         AscendC::LocalTensor<scalar_t> gateUpLocal = inQueueGateUp_.DeQue<scalar_t>();
 
-        // unstack (gate,up) into two distinct buffers, widen to fp32
         for (uint32_t i = 0; i < numRows; i++) {
             Cast(gate[i * width_], gateUpLocal[i * 2 * width_], AscendC::RoundMode::CAST_NONE, width_);
             Cast(up[i * width_], gateUpLocal[i * 2 * width_ + width_], AscendC::RoundMode::CAST_NONE, width_);
@@ -124,7 +124,6 @@ private:
         inQueueGateUp_.FreeTensor(gateUpLocal);
 
         if (hasDelta_ != 0) {
-            // same for lora_delta, then add
             AscendC::LocalTensor<scalar_t> deltaLocal = inQueueDelta_.DeQue<scalar_t>();
             for (uint32_t i = 0; i < numRows; i++) {
                 Cast(activated[i * width_], deltaLocal[i * 2 * width_], AscendC::RoundMode::CAST_NONE, width_);
@@ -149,36 +148,31 @@ private:
             AscendC::PipeBarrier<PIPE_V>();
         }
 
-        // swiglu
         AscendC::SwiGLU<float, false>(activated, up, gate, SWIGLU_BETA, numElements);
         AscendC::PipeBarrier<PIPE_V>();
 
-        // prepare bf_16 activations for W2 lora shink
-        // TODO: check how quality degrades if we use quantized inputs instead
+        // w2 LoRA consumes the activation before quantization.
         AscendC::LocalTensor<scalar_t> actLocal = outQueueAct_.AllocTensor<scalar_t>();
         Cast(actLocal, activated, AscendC::RoundMode::CAST_RINT, numElements);
         AscendC::PipeBarrier<PIPE_V>();
         outQueueAct_.EnQue(actLocal);
 
-        // reuse gate buffer as tmp for abs values
         Abs(gate, activated, numElements);
         AscendC::PipeBarrier<PIPE_V>();
 
         AscendC::LocalTensor<float> rowMax = rowMaxBuffer_.Get<float>();
-        // the problem with max-reduce is that we want to have scales as contiguous tensor, but we can only read 32B blocks from UB, and compute in repeats of 256B
-        // pass 1: each row W -> ceil(W/64) partials, at a 32B-aligned pitch
+        // Store one maximum per repeat at a 32-byte-aligned row pitch.
         for (uint32_t i = 0; i < numRows; i++) {
             AscendC::WholeReduceMax<float>(
-                maxs[i * reducePitch_],    // dst
-                gate[i * width_],          // src
-                (int32_t)FP32_PER_REPEAT,  // mask: all 64 lanes of the repeat
-                (int32_t)reduceFull_,      // repeatTime: W / 64
-                1,                         // dstRepStride: elements, we want contiguous output
-                1,                         // srcBlkStride: blocks, stride between blocks in repeat
-                (int32_t)UB_BLOCK_FLOATS,  // srcRepStride: elements, stride inside each block
-                AscendC::ReduceOrder::ORDER_ONLY_VALUE // don't return argmax
+                maxs[i * reducePitch_],
+                gate[i * width_],
+                (int32_t)FP32_PER_REPEAT,
+                (int32_t)reduceFull_,
+                1,
+                1,
+                (int32_t)UB_BLOCK_FLOATS,
+                AscendC::ReduceOrder::ORDER_ONLY_VALUE
             );
-            // mask is set per-repeat, so we need to operate the last w%64  in additional call with different mask
             if (reduceTail_ != 0) {
                     AscendC::WholeReduceMax<float>(
                         maxs[i * reducePitch_ + reduceFull_],
@@ -194,8 +188,7 @@ private:
             }
         AscendC::PipeBarrier<PIPE_V>();
 
-        // pass 2: partials -> one contiguous maximum per row.
-        // TODO: for support W > 64 * 64, replace two passes with a cycle log64(W)
+        // Two passes cover at most 64 * 64 elements per row.
         AscendC::WholeReduceMax<float>(
             rowMax, maxs, (int32_t)reducePartials_,
             (int32_t)numRows,
@@ -206,13 +199,11 @@ private:
         );
         AscendC::PipeBarrier<PIPE_V>();
 
-        // maxs -> scales
         AscendC::LocalTensor<float> scaleLocal = outQueueScale_.AllocTensor<float>();
         Muls(scaleLocal, rowMax, 1.0f / INT8_MAX_VALUE, numRows);
         AscendC::PipeBarrier<PIPE_V>();
         outQueueScale_.EnQue(scaleLocal);
 
-        // precumpute 127.0f / max per-row
         AscendC::LocalTensor<float> recip = recipBuffer_.Get<float>();
         AscendC::LocalTensor<float> ones = constBuffer_.Get<float>();
         Duplicate(ones, INT8_MAX_VALUE, (int32_t)numRows);
@@ -220,34 +211,30 @@ private:
         Div(recip, ones, rowMax, numRows);
         AscendC::PipeBarrier<PIPE_V>();
 
-        // repeats values into blocks (1, 2, 3) -> [1] * 8 + [2] * 8 + [3] * 8
-        // needed to feed stride=0 matmul later, reuses maxs buffer
+        // Replicate each reciprocal into a 32-byte block for broadcast.
         AscendC::Brcb(
-            maxs, // dst
-            recip, // src
-            (uint8_t)((numRows + UB_BLOCK_FLOATS - 1) / UB_BLOCK_FLOATS),  // repeatTime: ceil(numRows, 8 floats per block)
+            maxs,
+            recip,
+            (uint8_t)((numRows + UB_BLOCK_FLOATS - 1) / UB_BLOCK_FLOATS),
             AscendC::BrcbRepeatParams(
-                1,                // dstBlkStride: stride between blocks in repeat
-                UB_BLOCK_FLOATS   // dstRepStride: stride inside each blocks
+                1,
+                UB_BLOCK_FLOATS
             )
         );
         AscendC::PipeBarrier<PIPE_V>();
 
-        // scaling activations
-
-        // set 0-strides to broadcast scales to row elements
+        // Zero source strides broadcast one reciprocal per row.
         AscendC::BinaryRepeatParams bcast(
-            1,                // dstBlkStride:  blocks contiguous within a repeat
-            1,                // src0BlkStride: ditto, activations stream normally
-            0,                // src1BlkStride: pin to one block, do not walk the scales
-            UB_BLOCK_FLOATS,  // dstRepStride:  8 BLOCKS = the 64 fp32 per repeat
-            UB_BLOCK_FLOATS,  // src0RepStride: 8 BLOCKS = the 64 fp32 per repeat
-            0                 // src1RepStride: pin across repeats too, one scale per row
+            1,
+            1,
+            0,
+            UB_BLOCK_FLOATS,
+            UB_BLOCK_FLOATS,
+            0
         );
         uint32_t fullRepeats = width_ / FP32_PER_REPEAT;
         uint32_t tailMask = width_ % FP32_PER_REPEAT;
 
-        // the same mask is required, so processing the tail separately
         for (uint32_t i = 0; i < numRows; i++) {
             if (fullRepeats != 0) {
                 Mul(activated[i * width_], activated[i * width_], maxs[i * UB_BLOCK_FLOATS],
@@ -261,7 +248,7 @@ private:
         }
         AscendC::PipeBarrier<PIPE_V>();
 
-        // there is no fp32 -> int8 cast, so we do fp32->half->int8 in quant path
+        // AscendC needs an FP16 intermediate for FP32-to-INT8 conversion.
         AscendC::LocalTensor<half> halfLocal = up.ReinterpretCast<half>();
         Cast(halfLocal, activated, AscendC::RoundMode::CAST_RINT, numElements);
         AscendC::PipeBarrier<PIPE_V>();
@@ -326,7 +313,6 @@ private:
         op.Process();                                                                                \
     }
 
-// declare all dtype kernel
 ADD_LORA_SWIGLU_QUANT_TYPE_DECLARE(half)
 #if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
 ADD_LORA_SWIGLU_QUANT_TYPE_DECLARE(bfloat16_t)
@@ -360,3 +346,4 @@ extern void lora_add_swiglu_quant_fused_impl(AscendType type, void *stream, void
     }
 }
 }  // namespace vllm_ascend
+#endif

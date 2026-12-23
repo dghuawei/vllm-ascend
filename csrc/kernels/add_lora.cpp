@@ -2,44 +2,22 @@
  * Copyright (c) 2026. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
- * Replaces the bgmv per-token kernel: at small batch one-token-per-block left
- * most of the AIVs idle; this split fills the machine at any B and degrades to
- * one-token-per-block once B >= AIVs cores count.
- *
- *   shrink kernel: z[s][t][r] = scale * sum_h x[t,h] * A_s[slot,r,h]
- *     grid: (slice, token, rank-group) units; each block streams its rank
- *     group's A rows over H1 tiles with the x tile cast once per tile.
- *     z is staged to a GM fp32 workspace [S][B][R] (32B-aligned writes).
- *   expand kernel: y[t, off+j] (+)= sum_r z[s][t][r] * B_s[slot,j,r]
- *     grid: (token, chunk) units over the concatenated output range of up to
- *     4 slices (qkv / gate_up / o_proj / qkvz); chunks are multiples of the
- *     W-tile quantum (8192/R) so tiles never split across blocks; a chunk may
- *     straddle slice boundaries (handled by per-slice intersection). expand ports
- *     bgmv_expand's repeat-mask structure (dup z across a 256B repeat, Mul
- *     with src0RepStride=0, Block/PairReduceSum tree).
- *
- * Constraints (enforced by add_lora_eligible in torch_binding.cpp):
- *   - R in {8, 16, 32, 64}: must divide 64 (expand replicates z into a
- *     64-element repeat; also selects the reduce-tree shape below) and be a
- *     multiple of 8 (z_out row writes / z loads must stay 32B-aligned).
- *     R=8 reduces with a single BlockReduceSum (one output per 32B block),
- *     mirroring bgmv_expand's rank-8 path.
- *   - H1 / every H2_s / y width are multiples of 16; <= 4 slices;
- *     offset_start == 0 (the kernels address y from column 0)
- *   - indices are int64; -1 skips the token (overwrite mode zeroes it)
- * Native fp16/bf16 (template T), fp32 accumulate, deterministic.
+ * Shrink and expand share a [slice, token, rank] FP32 workspace.
+ * Splitting rank groups and output chunks keeps vector cores busy on small batches.
+ * Slot -1 leaves output untouched in add mode and zeros it in overwrite mode.
 */
 
+#ifndef ASCEND_PLATFORM_310P
 #include "kernel_operator.h"
 #include "types.h"
 
 namespace {
-constexpr uint32_t TILE_H = 4096;               // x / A-row tile (shrink phase)
-constexpr uint32_t SHRINK_RANK_SUB = 4;             // batch size for MTE2 load
-constexpr uint32_t SHRINK_TOK_SUB = 4;              // tokens per shrink unit-run
-constexpr uint32_t W_IN_TILE = 8192;            // B elements per expand compute tile
-constexpr uint32_t Y_OUT_TILE = 4096;           // max outputs per block (tmpY_ size)
-constexpr uint32_t NUM_BYTES_PER_REPEAT = 256;  // vector unit read granularity
+constexpr uint32_t TILE_H = 4096;
+constexpr uint32_t SHRINK_RANK_SUB = 4;
+constexpr uint32_t SHRINK_TOK_SUB = 4;
+constexpr uint32_t W_IN_TILE = 8192;
+constexpr uint32_t Y_OUT_TILE = 4096;
+constexpr uint32_t NUM_BYTES_PER_REPEAT = 256;
 constexpr uint32_t NUM_BLOCKS_PER_REPEAT = 8;
 constexpr uint32_t NUM_ELEMENTS_PER_REPEAT = NUM_BYTES_PER_REPEAT / sizeof(float);
 constexpr uint32_t BLOCK_REDUCE_NUM_REPEATS = W_IN_TILE / NUM_ELEMENTS_PER_REPEAT;
@@ -48,14 +26,12 @@ constexpr uint32_t PAIR_REDUCE_NUM_REPEATS_16 =
     / NUM_ELEMENTS_PER_REPEAT;
 constexpr uint32_t PAIR_REDUCE_NUM_REPEATS_32 = (PAIR_REDUCE_NUM_REPEATS_16 + 1) / 2;
 constexpr uint32_t R_MAX = 64;
-// reduce-tree strides (values mirror bgmv_expand's reduceSumParams):
-// dst advances one 32B block per repeat; src advances 8 blocks (= 256B repeat)
+// Match BGMV's reduction strides in 32-byte blocks.
 constexpr uint16_t REDUCE_DST_REP_STRIDE = 1;
 constexpr uint16_t REDUCE_SRC_BLK_STRIDE = 1;
 constexpr uint16_t REDUCE_SRC_REP_STRIDE = 8;
 }  // namespace
 
-// ============================ kernel 1: shrink =================================
 template <typename scalar_t>
 class LoraShrink {
 public:
@@ -103,8 +79,6 @@ public:
         }
         uint32_t L = 1;
         for (int64_t u = (int64_t)blockIdx * unitsPerCore_; u < end; u += L) {
-            // unit -> (slice, token, rank group); units are planned only for
-            // ACTIVE slices (h2 != 0), so s < nSlices <= 4 always holds
             const int64_t perSlice = (int64_t)batch_ * groups_;
             uint32_t s = (uint32_t)(u / perSlice);
             int64_t rem = u % perSlice;
@@ -115,8 +89,7 @@ public:
             if (slot < 0) {
                 continue;  // no-lora token: expand skips it too
             }
-            // run of following units sharing this slice, rank group and slot, so
-            // one A load serves all of them; L == 1 is the old behaviour
+            // Reuse the A tile across consecutive tokens for the same adapter.
             int64_t tok[SHRINK_TOK_SUB];
             tok[0] = t;
             while (L < SHRINK_TOK_SUB && u + (int64_t)L < end) {
@@ -146,8 +119,6 @@ public:
     }
 
 private:
-    // zero the run's stage rows, then accumulate this rank group's dots over
-    // H1 tiles: z[tok[j], r0..r1) += x[tok[j]] . A_s[slot]
     __aicore__ inline void ComputeRankGroup(uint32_t s, int64_t slot, const int64_t *tok,
                                             uint32_t L, uint32_t r0, uint32_t r1)
     {
@@ -176,8 +147,7 @@ private:
                 if (H1_ <= TILE_H) {
                     DataCopy(wLocal, wa_[s][aBase + (int64_t)rb * H1_], sub * n);
                 } else {
-                    // we are copying 4 rows, but each rows is longer than TILE_H
-                    // TODO: replace it with 1 strided datacopy
+                    // TODO: Use one strided copy for rows wider than TILE_H.
                     for (uint32_t i = 0; i < sub; ++i)
                         DataCopy(wLocal[i * n], wa_[s][aBase + (int64_t)(rb + i) * H1_ + h0], n);
                 }
@@ -204,9 +174,7 @@ private:
         }
     }
 
-    // fold scale (fp32, same rounding as the v1 vector Muls) and
-    // write this group's segment to the GM workspace (32B-aligned:
-    // rankBlock is a multiple of 8 and R % 8 == 0)
+    // Rank groups and workspace rows are 32-byte aligned.
     __aicore__ inline void StoreZ(uint32_t s, const int64_t *tok, uint32_t L, uint32_t r0,
                                   uint32_t r1)
     {
@@ -232,7 +200,6 @@ private:
     float scale_;
 };
 
-// ============================ kernel 2: expand =================================
 template <typename scalar_t>
 class LoraExpand {
 public:
@@ -301,9 +268,6 @@ public:
             }
             const uint64_t yRow = (uint64_t)t * yWidth_;
             if (slot < 0) {
-                // no-lora token: accumulate leaves y untouched; overwrite
-                // zeroes this block's chunk across all slices (chunk-local
-                // ZeroYRange; the union over chunks covers the full row).
                 if (!addInputs_) {
                     for (uint32_t s = 0; s < 4; ++s) {
                         uint32_t a, b;
@@ -314,9 +278,6 @@ public:
                 }
                 continue;
             }
-            // process the chunk's intersection with each slice (z is
-            // per-slice: A_s differs, so each intersection loads its own
-            // z row from the [S][B][R] workspace)
             for (uint32_t s = 0; s < 4; ++s) {
                 uint32_t a, b;
                 if (SliceOverlap(s, gs, ge, a, b)) {
@@ -327,8 +288,6 @@ public:
     }
 
 private:
-    // intersect the chunk [gs, ge) with slice s's range; empty for padding
-    // slices (h2 == 0 gives b == offs_[s] <= a) --- no separate skip needed
     __aicore__ inline bool SliceOverlap(uint32_t s, uint32_t gs, uint32_t ge, uint32_t &a,
                                            uint32_t &b)
     {
@@ -337,8 +296,7 @@ private:
         return a < b;
     }
 
-    // z workspace is [S][B][R]: each slice intersection reads its own row,
-    // then replicates it into one 256B repeat for the repeat-mask dot
+    // Repeat the rank vector to fill one 256-byte repeat.
     __aicore__ inline void BroadcastZ(int64_t t, uint32_t s)
     {
         AscendC::LocalTensor<float> z = zBuf_.Get<float>();
@@ -369,7 +327,6 @@ private:
         inQueueY_.EnQue(yLocal);
     }
 
-    // dot(dup vs one B tile) -> yTile[outOff...]; bgmv_expand Compute
     __aicore__ inline void ComputeTile(int32_t outOff,
                                        int32_t blockReduceRepeatCount = BLOCK_REDUCE_NUM_REPEATS,
                                        int32_t pairReduceRepeat16 = PAIR_REDUCE_NUM_REPEATS_16,
@@ -389,8 +346,7 @@ private:
         AscendC::PipeBarrier<PIPE_V>();
 
         if (R_ == 8) {
-            // one output per 32B block: the intra-block reduction IS the
-            // full dot (bgmv_expand's rank-8 shape)
+            // Rank 8 fits one reduction block per output.
             BlockReduceSum(yLocal[outOff], wTmp, blockReduceRepeatCount,
                            NUM_ELEMENTS_PER_REPEAT, REDUCE_DST_REP_STRIDE,
                            REDUCE_SRC_BLK_STRIDE, REDUCE_SRC_REP_STRIDE);
@@ -425,7 +381,6 @@ private:
         }
     }
 
-    // y[t, yAddr..yAddr+len) (+)= tmpY (cast fp32 -> T)
     __aicore__ inline void EpilogueTile(int32_t numElements)
     {
         AscendC::LocalTensor<float> yLocal = tmpY_.Get<float>();
@@ -463,11 +418,7 @@ private:
         AscendC::PipeBarrier<PIPE_MTE3>();
     }
 
-    // Process outputs [la, lb) of slice `s`, writing y at yAddr (= row + la).
-    // Unified full-tile + remainder path (merges v1's main loop and
-    // ComputeLastIteration); start offsets are multiples of 16 (chunk and
-    // slice boundaries), W reads at la*R elements are 32B-aligned, and the
-    // remainder W count rem*R is a multiple of 64 (rem % 16, R % 8).
+    // Chunk and slice boundaries keep B reads 32-byte aligned and tails in full repeats.
     __aicore__ inline void ProcessSliceRange(int64_t t, uint32_t s, int64_t slot, uint32_t la,
                                       uint32_t lb, uint32_t yAddr)
     {
@@ -509,8 +460,6 @@ private:
     uint32_t offs_[4];
     uint32_t totalH2_;
 
-    // repeat layouts copied from bgmv_expand (block=32B, 8 blocks per
-    // repeat); reduce strides live in the named constants above
     AscendC::UnaryRepeatParams castParams_ = {1, 1, 8, 4};
     AscendC::BinaryRepeatParams dotProductParams_ = {1, 1, 1, 8, 0, 8};
 };
@@ -551,7 +500,6 @@ LORA_EXPAND_DECLARE(bfloat16_t)
 
 namespace vllm_ascend {
 
-// Host-side grid planning shared by both launches.
 struct AddLoraGrid {
     uint32_t units;
     uint32_t unitsPerCore;
@@ -571,8 +519,6 @@ static inline AddLoraGrid PlanGrid(uint32_t units, uint32_t aivNum)
 }
 
 
-// shrink: (slice, token, rank-group) units; rank groups sized to fill the
-// machine at small B
 extern void lora_shrink_impl(AscendType type, void *stream, void *x,
                              void *const *wa, void *indices, void *z_ws,
                              uint32_t batch, uint32_t H1, uint32_t R,
@@ -593,8 +539,7 @@ extern void lora_shrink_impl(AscendType type, void *stream, void *x,
     uint32_t groups = (R + rankBlock - 1) / rankBlock;
     AddLoraGrid g1 = PlanGrid(nSlices * batch * groups, aivNum);
 
-    // pad descriptors to the fixed 4-slot launcher signature: unused slots
-    // repeat slot 0 (harmless --- the AscendC op only reads h2-sized ranges)
+    // The launcher needs four pointers even when it reads fewer slices.
     void *waf[4];
     for (uint32_t i = 0; i < 4; ++i) {
         waf[i] = wa[i < nSlices ? i : 0];
@@ -613,11 +558,6 @@ extern void lora_shrink_impl(AscendType type, void *stream, void *x,
     }
 }
 
-// expand: (token, chunk) units over the concatenated output range; chunk is a
-// multiple of the W-tile quantum (8192/R) and capped at Y_OUT_TILE (tmpY_size).
-// Reads the z workspace (z_in) produced either by lora_shrink_impl
-// above or by any other shrink kernel that wrote into the same [S,B,R]
-// fp32 layout (gmm/bgmv shrink paths use the identical buffer shape).
 extern void lora_expand_impl(AscendType type, void *stream, void *z_in,
                              void *const *wb, void *indices, void *y,
                              uint32_t batch, uint32_t R, const uint32_t *h2,
@@ -637,9 +577,7 @@ extern void lora_expand_impl(AscendType type, void *stream, void *z_in,
     if (wantChunks < 1) {
         wantChunks = 1;
     }
-    // outPerTile in {128, 256, 512, 1024} (R in {8,16,32,64}) divides
-    // Y_OUT_TILE, so a plain cap preserves the W-tile quantum --- no alignment
-    // fixups needed
+    // outPerTile divides Y_OUT_TILE for every supported rank.
     uint32_t chunk = outPerTile * ((totalH2 + wantChunks * outPerTile - 1) / (wantChunks * outPerTile));
     if (chunk > Y_OUT_TILE) {
         chunk = Y_OUT_TILE;
@@ -660,3 +598,4 @@ extern void lora_expand_impl(AscendType type, void *stream, void *z_in,
     }
 }
 }  // namespace vllm_ascend
+#endif

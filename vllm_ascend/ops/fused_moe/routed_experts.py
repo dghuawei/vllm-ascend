@@ -275,8 +275,6 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
 
             lora_group_list = mlp_compute_input.group_list
             if mlp_compute_input.expanded_row_idx is not None and mlp_compute_input.topk_ids is not None:
-                # AllGather path: single-pass combined index (replaces the
-                # recovery + build chain), stashed for the w13/w2 applies.
                 lora_context.combined_lora_idx_allgather = _build_combined_lora_idx_allgather(
                     lora_context,
                     mlp_compute_input.expanded_row_idx,
@@ -336,11 +334,8 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         )[0]
 
         # LoRA w2 delta: applied to the down-proj output, with the activation
-        # output as the lora_a input. Gate on lora_context (not _lora_routing):
-        # on the AllGather path _lora_routing is None by design and
-        # moe_lora_apply_w2 consumes the combined_lora_idx_allgather stash instead --
-        # gating on _lora_routing here silently skipped the w2 (down_proj)
-        # delta for every unquantized TP/AllGather deployment.
+        # output as the lora_a input.
+        # AllGather uses the cached row index and leaves _lora_routing unset.
         if mlp_compute_input.lora_context is not None:
             from vllm_ascend.lora.fused_moe import moe_lora_apply_w2
 

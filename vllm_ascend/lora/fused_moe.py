@@ -91,10 +91,7 @@ def prepare_lora_indices(
 
 
 def _gather_by_row_permutation(values: torch.Tensor, mapping: torch.Tensor) -> torch.Tensor:
-    """
-    Sorting int32/int64 keys falls back to AiCpu on Ascend,
-    so we cast it in fp32. Result is identical.
-    """
+    # FP32 sort keys avoid AiCPU on A2.
     return values[torch.argsort(mapping.reshape(-1).to(torch.float32))]
 
 
@@ -161,9 +158,6 @@ def all2all_lora_indices(
     permuted = getattr(lora_context, "permuted_lora_indices", None)
     if permuted is None:
         return
-    # Imported lazily: pulling moe_utils at module level drags the ops
-    # package __init__ (fused_moe -> prepare_finalize), which re-enters
-    # this partially initialised module for prepare_lora_indices.
     from vllm_ascend.ops.fused_moe.moe_utils import async_all_to_all
 
     lora_dtype = permuted.dtype
@@ -211,11 +205,10 @@ def _assert_ascend_moe_lora_supported(base_layer: nn.Module) -> None:
         )
 
 
-def _ep_allgather_slots(lora_context, num_tokens):
+def _ep_allgather_slots(lora_context, num_tokens: int) -> torch.Tensor:
+    dp_size = getattr(lora_context, "dp_size", 1)
     slots = getattr(lora_context, "gathered_lora_indices", None)
-    if getattr(lora_context, "dp_size", 1) > 1 and (
-        slots is None or getattr(lora_context.punica_wrapper, "moe_lora_slot_ids", None) is None
-    ):
+    if dp_size > 1 and (slots is None or getattr(lora_context.punica_wrapper, "moe_lora_slot_ids", None) is None):
         raise ValueError("AllGather EP LoRA with DP > 1 requires cross-DP adapter coordination and gathered slots.")
     if slots is None:
         slots = getattr(lora_context, "split_lora_indices", None)
@@ -229,7 +222,7 @@ def _ep_allgather_slots(lora_context, num_tokens):
 
     # A shorter replay only overwrites the live prefix of the captured slot
     # buffer. The runner's mask is local; cross-DP slots are padded before gather.
-    if getattr(lora_context, "dp_size", 1) == 1 and is_forward_context_available():
+    if dp_size == 1 and is_forward_context_available():
         padding = get_forward_context().is_padding
         if padding is not None and padding.shape == slots.shape:
             slots = slots.masked_fill(padding, -1)
@@ -265,16 +258,8 @@ def _recover_moe_lora_routing_allgather(lora_context, expanded_row_idx, topk_ids
     input shape (value-independent), so this stays graph-capturable -- no
     ``.item()``/data-dependent host sync.
 
-    Under expert parallelism the dispatcher restricts routing to the local
-    expert range (``active_expert_range``). Per the npu_moe_init_routing_v2
-    contract (row_idx_type=0): active pairs keep their compacted destination
-    row in ``[0, available)`` while inactive pairs are filled with -1, and
-    the tail rows of the static (num_tokens * top_k)-row tensors are
-    undefined. Recovery therefore (a) pushes inactive pairs past the valid
-    destination range before ``argsort`` so the first entries of the inverse
-    still map dispatched row -> original pair, and (b) converts global expert
-    ids to this rank's local ids, disabling LoRA on rows whose pair routed
-    to another rank (including the undefined tail) via the -1 slot sentinel.
+    With EP, only rank-local pairs have compact destinations and the remaining
+    rows are undefined. Mark those rows with adapter slot -1.
     """
     if getattr(lora_context, "use_ep", False):
         return _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids)
@@ -283,21 +268,14 @@ def _recover_moe_lora_routing_allgather(lora_context, expanded_row_idx, topk_ids
     dest = expanded_row_idx.reshape(-1).to(torch.long)
     num_pairs = dest.numel()
     active = dest >= 0
-    # Keys keep active destinations in [0, available) and push inactive
-    # pairs beyond num_pairs (distinct keys -> deterministic argsort), so
-    # inv maps dispatched rows to their original pairs and every undefined
-    # tail row lands on an inactive pair that is masked out below.
+    # Unique keys put inactive pairs last without changing the graph shape.
     keys = torch.where(active, dest, num_pairs + torch.arange(num_pairs, device=dest.device))
-    # again sorting issue with fallback to AiCPU
+    # FP32 sort keys avoid AiCPU on A2.
     inv = torch.argsort(keys.to(torch.float32))
     expert_per_row = topk_ids.reshape(-1)[inv].to(torch.long)
 
     # token_lora_indices is a 1D LongTensor sized to max_num_batched_tokens
-    # (host-known constant). When prepare split the batch across TP ranks
-    # (flash-comm off), the dispatched rows come from this rank's shard and
-    # split_lora_indices carries the matching (padded) shard slots; with
-    # flash-comm on (the SP/EP AllGather deployment) prepare keeps the full
-    # batch and the global indices apply. Prefer the split when present.
+    # (host-known constant). TP-split dispatch uses shard-local slots.
     lora_indices = getattr(lora_context, "split_lora_indices", None)
     if lora_indices is None:
         lora_indices = lora_context.punica_wrapper.token_lora_indices
@@ -310,7 +288,7 @@ def _recover_moe_lora_routing_allgather(lora_context, expanded_row_idx, topk_ids
 
 
 def _build_combined_lora_idx_allgather(lora_context, expanded_row_idx, topk_ids):
-    """Build one per-row gather index for the gate/up and down projections."""
+    """Build the gather index shared by w13 and w2."""
     if (
         getattr(lora_context.punica_wrapper, "_lora_custom_ops", False) is not True
         or expanded_row_idx.dtype not in (torch.int32, torch.int64)
@@ -342,8 +320,7 @@ def _build_combined_lora_idx_allgather(lora_context, expanded_row_idx, topk_ids)
 
 
 def _pad_allgather_lora_groups(group_list: torch.Tensor, rows: int) -> torch.Tensor:
-    # AllGather EP leaves inactive rows in a fixed-size buffer. The grouped
-    # LoRA matmul needs counts covering the buffer; its -1 indices mask the tail.
+    # GMM counts cover the padded buffer. Slot -1 masks inactive rows.
     tail = rows - group_list[:-1].sum()
     return torch.cat((group_list[:-1], tail.to(group_list.dtype).view(1)))
 
@@ -382,10 +359,7 @@ def _recover_moe_lora_routing_all2all(
     if exchanged_lora_indices is None:
         raise AssertionError("AlltoAll MoE LoRA requires exchanged_lora_indices in lora_context.")
 
-    # Build per-token expert IDs via cumsum+searchsorted: equivalent to the
-    # previous repeat_interleave(arange(E), group_list) but the search runs
-    # on the vector cores (repeat_interleave with tensor repeats takes a slower
-    # path). Output length stays sum(group_list)-dependent as before
+    # searchsorted stays on the vector cores with device-side group counts.
     group_ends = torch.cumsum(group_list.to(torch.int64), dim=0)
     lora_per_row = exchanged_lora_indices.reshape(-1).to(torch.long)
     num_rows = int(group_ends[-1]) if group_ends.numel() else 0
@@ -418,10 +392,9 @@ def moe_lora_apply_w13(
         lora_routing: (expert_per_row, lora_per_row) pre-computed by the
             caller via _recover_moe_lora_routing (AllGather) or
             _recover_moe_lora_routing_all2all (AlltoAll).
-        group_list: base per-expert row counts, reused by the gmm path.
+        group_list: Per-expert row counts for GMM.
 
-    Returns:
-        The delta when it was not folded into ``gate_up_out``, else None.
+    Returns the delta if it was not folded into ``gate_up_out``.
     """
     expert_ids, slots = lora_routing if lora_routing is not None else (None, None)
     if expert_ids is not None and expert_ids.numel() == 0:
@@ -454,7 +427,7 @@ def moe_lora_apply_w13(
 
 
 def moe_lora_apply_w2(lora_context, *, down_out, silu_out, lora_routing, group_list=None, group_list_type=1):
-    """Add the down projection's LoRA delta and clear per-forward indices."""
+    """Apply w2 LoRA and clear the per-forward indices."""
     expert_ids, slots = lora_routing if lora_routing is not None else (None, None)
     if expert_ids is not None and expert_ids.numel() == 0:
         reset_lora_indices(lora_context)

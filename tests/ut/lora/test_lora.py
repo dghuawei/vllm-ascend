@@ -768,8 +768,7 @@ def test_lora_deferred_imports_usable_after_standalone_import_and_ops_init() -> 
 
 def test_moe_lora_apply_propagates_fully_sharded_metadata() -> None:
     punica_wrapper = Mock()
-    # moe_lora_apply_w2 folds the return ("delta is not None" contract);
-    # a fold-in-place dispatch returns None.
+    # The mock returns None for an in-place update.
     punica_wrapper.add_lora_fused_moe.return_value = None
     context = SimpleNamespace(
         punica_wrapper=punica_wrapper,
@@ -812,8 +811,7 @@ def test_moe_lora_apply_propagates_fully_sharded_metadata() -> None:
     ],
 )
 def test_decode_metadata_refreshes_no_lora_with_real_mapping(index_mapping, lora_index_to_id, expected_no_lora) -> None:
-    # no_lora flows through the base chain: index_mapping carries adapter
-    # ids (0 and -1 both mean "no lora"); no_lora = all-sentinel batch.
+    # Both 0 and -1 mean no adapter in index_mapping.
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.lora.layers.utils import LoRAMapping
 
@@ -854,13 +852,7 @@ def _make_context(*, top_k, use_ep, local_num_experts, token_lora_indices, ep_ra
 
 
 def _simulate_dispatch(topk_ids, first_expert, last_expert):
-    """Simulate npu_moe_init_routing_v2 (row_idx_type=0, count mode).
-
-    Active pairs are sorted by expert id (stable in pair order) into the
-    compacted head of the output; inactive pairs become -1.
-    Returns (dest, sorted_pair_order) where dest[p] is pair p's destination
-    row (or -1) and sorted_pair_order lists the active pairs by destination.
-    """
+    """Simulate count mode with stable expert order and -1 for inactive pairs."""
     flat_experts = topk_ids.reshape(-1).tolist()
     active_pairs = [p for p, e in enumerate(flat_experts) if first_expert <= e < last_expert]
     by_expert = sorted(active_pairs, key=lambda p: flat_experts[p])
@@ -897,12 +889,10 @@ def test_ep_recovery_matches_bruteforce(num_ranks, seed):
         flat_experts = topk_ids.reshape(-1)
         n_active = len(order)
         pair = torch.tensor(order, dtype=torch.long)
-        # active rows: local expert id and the token's lora slot
         assert torch.equal(expert_per_row[:n_active], flat_experts[pair] - first)
         assert torch.equal(lora_per_row[:n_active], token_lora_indices[pair // top_k])
-        # other-rank rows and the undefined tail must be disabled
+        # The fixed-size tail and remote rows must disable LoRA.
         assert torch.all(lora_per_row[n_active:] == -1)
-        # clamped into the local expert range, never OOB
         assert ((expert_per_row[n_active:] >= 0) & (expert_per_row[n_active:] < experts_per_rank)).all()
 
 
@@ -922,19 +912,17 @@ def test_no_ep_recovery_is_legacy_equivalent(seed):
     dest, order = _simulate_dispatch(topk_ids, 0, num_experts)
     expert_per_row, lora_per_row = _recover_moe_lora_routing_allgather(ctx, dest, topk_ids)
 
-    # legacy algorithm: abs + argsort over a complete permutation
+    # Compare with the complete permutation used without EP.
     inv_perm = torch.argsort(torch.abs(dest))
     legacy_expert = topk_ids.reshape(-1)[inv_perm].to(torch.long)
     legacy_lora = token_lora_indices[(inv_perm // top_k).clamp_(max=31)]
 
     assert torch.equal(expert_per_row, legacy_expert)
     assert torch.equal(lora_per_row, legacy_lora)
-    # every row is active without EP
     assert len(order) == num_tokens * top_k
 
 
 def test_ep_all_rows_other_rank_stays_disabled():
-    """Rank whose local range receives zero pairs must disable every row."""
     num_tokens, top_k = 6, 2
     topk_ids = torch.zeros((num_tokens, top_k), dtype=torch.int64)  # all expert 0
     token_lora_indices = torch.zeros((16,), dtype=torch.long)  # all lora slot 0
@@ -953,9 +941,7 @@ def test_ep_all_rows_other_rank_stays_disabled():
 
 
 def test_prefers_split_lora_indices_when_present():
-    """With flash-comm off, prepare splits the batch per TP rank and stores
-    the matching shard slots in split_lora_indices (padded with -1); the
-    recovery must index those, not the global token_lora_indices."""
+    """FlashComm off uses padded slots from the TP shard."""
     num_tokens, top_k = 8, 2
     topk_ids = torch.randint(0, 16, (num_tokens, top_k), dtype=torch.int64)
     global_indices = torch.randint(0, 2, (32,), dtype=torch.long)
@@ -975,8 +961,6 @@ def test_prefers_split_lora_indices_when_present():
 
 
 def test_ep_with_split_indices_uses_shard_slots():
-    """EP + token-split prepare: shard slots still resolve per dispatched row,
-    non-local rows disabled via -1."""
     num_tokens, top_k, experts_per_rank = 8, 2, 8
     topk_ids = torch.randint(0, 16, (num_tokens, top_k), dtype=torch.int64)
     shard_indices = torch.randint(0, 2, (num_tokens,), dtype=torch.long)
@@ -1000,7 +984,6 @@ def test_ep_with_split_indices_uses_shard_slots():
 
 
 def test_shapes_are_value_independent():
-    """Graph-capturability: outputs must depend only on input shapes."""
     token_lora_indices = torch.zeros((16,), dtype=torch.long)
     ctx = _make_context(
         top_k=2,
@@ -1018,7 +1001,6 @@ def test_shapes_are_value_independent():
 
 
 def _legacy_chain(ctx, dest, topk_ids):
-    """Reference: the historical recovery + build composition."""
     from vllm_ascend.lora.fused_moe import (
         _recover_moe_lora_routing_allgather,
     )
@@ -1031,10 +1013,7 @@ def _legacy_chain(ctx, dest, topk_ids):
 @pytest.mark.parametrize("num_ranks", [2, 4])
 @pytest.mark.parametrize("use_ep", [True, False])
 def test_merged_combined_idx_matches_legacy_chain(num_ranks, use_ep):
-    # CPU mock test: check the merged-vs-legacy formula on the torch
-    # reference implementation (_build_combined_lora_idx_allgather_torch);
-    # bit-equality of the in-tree op against the reference is covered by
-    # tests/ut/lora/test_lora_ops.py on NPU.
+    # NPU parity is covered in test_lora_ops.py.
     from vllm_ascend.lora.fused_moe import _build_combined_lora_idx_allgather_torch
 
     torch.manual_seed(0)
@@ -1044,7 +1023,6 @@ def test_merged_combined_idx_matches_legacy_chain(num_ranks, use_ep):
     num_tokens, top_k = 24, 2
     topk_ids = torch.randint(0, num_experts, (num_tokens, top_k), dtype=torch.int64)
     token_lora_indices = torch.randint(-1, 2, (64,), dtype=torch.long)
-    # include a disabled adapter
     adapter_enabled = torch.ones(3, dtype=torch.int32)
     adapter_enabled[1] = 0
 
@@ -1058,7 +1036,6 @@ def test_merged_combined_idx_matches_legacy_chain(num_ranks, use_ep):
     )
     ctx.adapter_enabled = adapter_enabled
     ctx.num_experts = experts_per_rank if use_ep else num_experts
-    # the merged builder reads the stacks for num_experts
     ctx.w13_lora_a_stacked = (torch.empty(2, ctx.num_experts, 4, 8),)
 
     flat = topk_ids.reshape(-1)

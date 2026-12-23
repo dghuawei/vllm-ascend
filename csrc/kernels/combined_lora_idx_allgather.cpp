@@ -2,46 +2,18 @@
  * Copyright (c) 2026. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
- * Combined LoRA gather index for the AllGather MoE backend — final phase of
- * _build_combined_lora_idx_allgather:
- *
- *   keys = dest.to(fp32) with inactive (-1) masked to n (aten, caller)
- *   inv  = at::argsort(keys)                                (aten, caller)
- *   THIS KERNEL: per row r, p = inv[r]:
- *                    token  = p / top_k
- *                    slot   = token < num_valid_tokens ? lora_indices[token] : -1
- *                    expert = topk_ids[p] - first_expert_idx   (0 without EP)
- *                    enabled = dest[p] >= 0 && slot >= 0
- *                              && adapter_enabled[slot] != 0
- *                              && 0 <= expert < num_experts
- *                    out[r] = enabled ? slot * num_experts + expert : -1
- *
- * Active dests are unique (npu_moe_init_routing_v2), so rows [0, available)
- * gather their exact pair; inactive pairs share the trailing key tie and
- * each yields -1 (enabled requires dest >= 0), so the tie order does not
- * affect the output and out is bit-identical to the torch chain
- * (tests/ut/lora/test_combined_idx_dedup.py).
- *
- * Constraints:
- *   - the kernel is launched after aten producers on the same stream (the
- *     add_lora shrink/expand pattern); an aten op consuming the output of a
- *     raw-launched kernel is not stream-ordered, so keys/argsort stay aten
- *   - GM outputs must be vectorized UB->GM DataCopy/DataCopyPad writes;
- *     GlobalTensor::SetValue GM stores are unreliable on this stack. GM
- *     scalar loads (GetValue) are fine (same pattern as lora_shrink's index
- *     reads)
- *   - static shapes only; graph-capturable
- *
- * EDITING NOTE: parsed by the build's auto_gen tool — pointer parameters
- * MUST be written `__gm__ void* name` (star on the type, not the name).
+ * The caller sorts unique active destinations first. Tied inactive pairs all emit -1.
+ * Use DataCopy/DataCopyPad for GM writes because scalar SetValue is unreliable.
+ * The build generator requires pointer parameters spelled `__gm__ void* name`.
  */
 
+#ifndef ASCEND_PLATFORM_310P
 #include "kernel_operator.h"
 #include "types.h"
 
 namespace {
 
-constexpr uint32_t CLI_BLOCK = 256;  // rows per unit (UB: 2KB inv + 2KB out)
+constexpr uint32_t CLI_BLOCK = 256;
 
 template <typename DEST_T, typename TOPK_T>
 class CombinedLoraIdxFinalize {
@@ -145,8 +117,6 @@ COMBINED_LORA_IDX_FINALIZE_DECLARE(int64_t, int64_t, i64_i64)
 
 namespace vllm_ascend {
 
-// Host-side grid planning: one unit per CLI_BLOCK rows, units spread over
-// the AIVs (mirrors add_lora).
 extern void combined_lora_idx_allgather_finalize_impl(void *stream, void *dest, void *topk,
                                             void *lora_indices, void *adapter_enabled,
                                             void *inv, void *out, uint32_t num_pairs,
@@ -184,3 +154,4 @@ extern void combined_lora_idx_allgather_finalize_impl(void *stream, void *dest, 
     }
 }
 }  // namespace vllm_ascend
+#endif

@@ -1077,11 +1077,7 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
     packed_modules_mapping = {
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
-    # Skip mtp.*/dspark draft keys when loading LoRA adapters: the draft model
-    # is never LoRA-wrapped in vLLM v1 (no SupportsLoRA on the drafter, no
-    # lora manager for it), so these tensors are dead weight at best and a
-    # stray dense mtp key (e.g. mtp.0.self_attn.wq_a) would otherwise fail
-    # check_unexpected_modules and abort loading of the whole adapter.
+    # The vLLM v1 drafter has no LoRA wrappers for MTP weights.
     lora_skip_prefixes = ["mtp."]
     model_cls = DeepseekV4Model
     # Hash-MoE routing needs token IDs on later PP stages.
@@ -1277,11 +1273,7 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
 
             is_fusion_moe_shared_experts_layer = rocm_aiter_moe_shared_expert_enabled and ("mlp.shared_experts" in name)
 
-            # When an expert weight is skipped (not local to this EP rank),
-            # the `continue` in the num_chunks loop below falls through to the
-            # trailing loaded_params.add(name) and phantom-logs the checkpoint
-            # name of a tensor that was never loaded. Guard the add with this
-            # flag so loaded_params only ever contains actually-loaded names.
+            # A skipped expert can fall through the inner chunk loop without loading.
             skip_add = False
 
             for param_name, weight_name, shard_id in stacked_params_mapping:

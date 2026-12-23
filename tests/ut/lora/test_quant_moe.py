@@ -9,6 +9,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware import AscendDeviceType, device_type_from_runtime_soc
 from vllm_ascend.lora import quant_moe
 from vllm_ascend.lora.punica_npu import (
     PunicaWrapperNPU,
@@ -28,12 +29,13 @@ from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
 from vllm_ascend.quantization.quant_type import QuantType
 
-_HAS_NPU = (
+_HAS_A2_LORA_OPS = (
     hasattr(torch, "npu")
     and torch.npu.is_available() is True
     and hasattr(torch.ops._C_ascend, "set_lora_gmm_work_threshold")
+    and device_type_from_runtime_soc(torch.npu.get_soc_version()) == AscendDeviceType.A2
 )
-npu_only = pytest.mark.skipif(not _HAS_NPU, reason="lora_add_swiglu_quant_fused requires an NPU")
+npu_only = pytest.mark.skipif(not _HAS_A2_LORA_OPS, reason="lora_add_swiglu_quant_fused requires an A2 NPU")
 DEV = "npu:0"
 
 QUANT_MOE = "vllm_ascend.lora.quant_moe"
@@ -95,8 +97,6 @@ def _make_input(**overrides) -> MoEMlpComputeInput:
     ],
 )
 def test_dynamic_int8_lora_injects_at_float_boundaries(comm_type, mlp_input, monkeypatch) -> None:
-    # Pins the sequential injection flow; the aux-stream overlap is disabled
-    # (its delta-buffer apply mode is covered by test_overwrite_delta_matches_inplace).
     monkeypatch.setenv("VLLM_ASCEND_LORA_MOE_OVERLAP", "0")
     quantized_input = torch.ones(2, 4, dtype=torch.int8)
     input_scale = torch.ones(2)
@@ -142,15 +142,12 @@ def test_dynamic_int8_lora_injects_at_float_boundaries(comm_type, mlp_input, mon
     assert gmm1.call_args.kwargs["x"][0] is quantized_input
     assert gmm2.call_args.kwargs["hidden_states"] is quantized_activated
     if comm_type == MoECommType.ALLGATHER:
-        # single-pass merged builder; the recovery chain must not run
         build_combined.assert_called_once_with(
             mlp_input.lora_context,
             mlp_input.expanded_row_idx,
             mlp_input.topk_ids,
         )
         recover_all2all.assert_not_called()
-        # w13 built the index and w2 consumed it; the stash is cleaned up
-        # after the layer instead of lingering for the staleness guard.
         assert not hasattr(mlp_input.lora_context, "combined_lora_idx_allgather")
     else:
         recover_all2all.assert_called_once_with(
@@ -436,10 +433,6 @@ def test_mc2_comm_type_is_unsupported() -> None:
     ],
 )
 def test_fused_w13_epilogue_eligibility_follows_custom_ops(custom_ops, expected) -> None:
-    """The swiglu-quant fusion must track the wrapper's fused-op support.
-
-    Wrappers without the capability flag use the ordinary activation path.
-    """
     if custom_ops == "absent":
         wrapper = SimpleNamespace()
     else:
@@ -450,17 +443,12 @@ def test_fused_w13_epilogue_eligibility_follows_custom_ops(custom_ops, expected)
     assert _fused_w13_epilogue_eligible(mlp_input, lora_context, gate_up) is expected
 
 
-# Fused add_lora MoE path numeric tests: the fused op vs the legacy per-row
-# bgmv loop and the einsum reference, on DS-V4-Flash-shaped w13/w2 stacks with
-# expert-dispatched rows, mixed adapters and -1 rows; rank 16 and rank 8.
-
 H, INTER, R, W, E_LOCAL = 7168, 2048, 16, 2, 8
 W13_SLICES = (INTER, INTER)
 W2_SLICES = (H,)
 
 
 def _make_wrapper():
-    """Bare wrapper with just the state add_lora_fused_moe touches."""
     wrapper = object.__new__(PunicaWrapperNPU)
     wrapper._no_lora_cpu = torch.tensor(False, dtype=torch.bool)
     wrapper._lora_custom_ops = True
@@ -483,7 +471,6 @@ def _make_case(rows, seed, with_offset=0, rank=R):
     b13 = [(torch.randn(W, E_LOCAL, s, rank, device=DEV) * 0.05).bfloat16() for s in W13_SLICES]
     a2 = [(torch.randn(W, E_LOCAL, rank, INTER, device=DEV) * 0.05).bfloat16() for _ in W2_SLICES]
     b2 = [(torch.randn(W, E_LOCAL, s, rank, device=DEV) * 0.05).bfloat16() for s in W2_SLICES]
-    # mixed adapters, ~1/4 rows without adapter (-1)
     token_lora_mapping = torch.randint(-1, W, (rows,), device=DEV, dtype=torch.long)
     adapter_enabled = torch.ones(W + 1, device=DEV, dtype=torch.int32)
     expert_ids = torch.randint(0, E_LOCAL, (rows,), device=DEV, dtype=torch.long)
@@ -507,8 +494,7 @@ def _reference(x, a_stack, b_stack, mapping, expert_ids, y_width, offset, seed_y
 
 
 def _run(wrapper, x, a_stack, b_stack, mapping, enabled, eids, y):
-    # combined_idx doubles as group_list: these rows stay under the gmm
-    # threshold set in _make_wrapper, so the per-row index is a safe stand-in.
+    # The threshold disables GMM, so combined_idx can stand in for group counts.
     combined_idx = build_combined_lora_idx_allgather(mapping, eids, enabled, a_stack[0].shape[1])
     wrapper.add_lora_fused_moe(
         y=y,
@@ -526,8 +512,6 @@ def _run(wrapper, x, a_stack, b_stack, mapping, enabled, eids, y):
 @pytest.mark.parametrize("rank", [16, 8])
 @npu_only
 def test_fused_matches_reference(rows, rank):
-    """The fused op vs the fp32 einsum reference on w13 and w2 stacks
-    (rank 16 natively, rank 8 through the narrow reduce branch)."""
     wrapper = _make_wrapper()
     x, a13, b13, a2, b2, mapping, enabled, eids = _make_case(rows, seed=rows, rank=rank)
 
@@ -535,7 +519,6 @@ def test_fused_matches_reference(rows, rank):
     _run(wrapper, x, a13, b13, mapping, enabled, eids, y13)
     assert (y13.float() - ref13).abs().max().item() < 3e-2
 
-    # w2 (1 slice; its lora A consumes the silu output of dim I)
     x2 = (torch.randn(rows, INTER, device=DEV) * 0.3).bfloat16()
     y2, ref2 = _reference(x2, a2, b2, mapping, eids, H, 0, seed_y=200)
     _run(wrapper, x2, a2, b2, mapping, enabled, eids, y2)
@@ -543,16 +526,13 @@ def test_fused_matches_reference(rows, rank):
 
 
 def _pad_stacks_to_r16(a_stack, b_stack):
-    """Zero-pad rank-8 stacks to rank 16 (A rows / B cols 8..15 = 0), the
-    layout vLLM core's set_lora produces for a rank-8 adapter served with
-    --max-lora-rank 16."""
+    """Match vLLM's rank-8 layout under --max-lora-rank 16."""
     a16, b16 = [], []
     for a8 in a_stack:
         a = torch.zeros(*a8.shape[:-2], 16, a8.shape[-1], device=DEV, dtype=a8.dtype)
         a[..., :8, :] = a8
         a16.append(a)
     for b8 in b_stack:
-        # b8 is [W, E, out, 8]; build the [W, E, out, 16] pad directly
         b = torch.zeros(*b8.shape[:-1], 16, device=DEV, dtype=b8.dtype)
         b[..., :8] = b8
         b16.append(b)
@@ -561,9 +541,7 @@ def _pad_stacks_to_r16(a_stack, b_stack):
 
 @npu_only
 def test_r8_native_matches_padded_r16():
-    """Native R=8 run vs the same weights zero-padded to R=16 (what serving
-    with --max-lora-rank 16 does today): identical math — the padded lanes
-    contribute exact zeros — so only reduce-tree ordering differs."""
+    """Padding adds exact zeros. The reduction order can differ."""
     wrapper = _make_wrapper()
     rows = 64
     x, a13, b13, a2, b2, mapping, enabled, eids = _make_case(rows, seed=17, rank=8)
@@ -578,9 +556,7 @@ def test_r8_native_matches_padded_r16():
 
 @npu_only
 def test_r8_remainder_edges():
-    """Slice widths that are not multiples of the R=8 W-tile quantum (1024
-    outputs): exercises expand's remainder tile and chunk/slice-boundary
-    straddling (the 1040-width slice leaves a 16-output tail intersection)."""
+    """Rank 8 expands in tiles of 1024 outputs."""
     wrapper = _make_wrapper()
     rows, e_out = 32, 8
     widths = (1040, 1552)  # both multiples of 16, neither of 1024
@@ -610,8 +586,6 @@ def test_no_adapter_rows_untouched():
 
 @npu_only
 def test_large_rows_falls_back_inside_op():
-    """rows > decode cap: the op's internal bgmv-pair fallback must still be
-    correct (same math as the legacy loop)."""
     wrapper = _make_wrapper()
     rows = 512
     x, a13, b13, _, _, mapping, enabled, eids = _make_case(rows, seed=9)
@@ -623,8 +597,6 @@ def test_large_rows_falls_back_inside_op():
 @pytest.mark.parametrize("rows,rank", [(8, 16), (288, 8)])
 @npu_only
 def test_overwrite_delta_matches_inplace(rows, rank):
-    """overwrite=True (aux-stream delta-buffer mode) must produce a delta
-    that, once added to the base output, equals the in-place apply."""
     wrapper = _make_wrapper()
     x, a13, b13, a2, b2, mapping, enabled, eids = _make_case(rows, seed=rows, rank=rank)
     torch.manual_seed(31)
@@ -672,27 +644,18 @@ def test_overwrite_delta_matches_inplace(rows, rank):
         assert err < 1e-2, err
 
 
-# Fused w13 epilogue kernel (csrc/kernels/lora_add_swiglu_quant_fused.cpp),
-# called directly via torch.ops._C_ascend.lora_add_swiglu_quant_fused -- the
-# same op the sequential/overlap w13 epilogues in quant_moe.py use.
-# Semantics (fp32 math): g/u = gate/up + delta (clamped to +-limit when
-# limit > 0); act = u * g * sigmoid(g) cast to bf16/fp16; scale = rowmax/127;
-# y = int8 via fp32->fp16->int8 double rounding. Zero-max rows dequantize to
-# exactly 0 via scale == 0. Binding contract: 2-D contiguous bf16/fp16
-# [T, 2W] with W a multiple of 64 in [64, 4096]; other widths must raise.
+# Quantization rounds through FP16 and leaves the INT8 payload unspecified when scale is zero.
 
-# ACT_TOL: one bf16/fp16 ulp of sigmoid drift; payload: +-1 at rounding
-# boundaries; dequant bound: one quant step plus absolute slack.
+# Tolerances cover sigmoid drift and one INT8 step at rounding boundaries.
 ACT_TOL = 4e-2
 PAYLOAD_MAX_DIFF = 1
 PAYLOAD_MAX_MISMATCH_FRAC = 0.02
 DEQUANT_STEP_FRAC = 0.6
 DEQUANT_ABS_SLACK = 1e-3
 
-# legal widths (W % 64 == 0) across the kernel's tile transitions
 WIDTH_SWEEP = [64, 512, 2048, 4096]
 
-# tile boundaries and both sides of the per-core token split
+# Cover tile boundaries and per-core splits.
 BATCH_SWEEP = [1, 16, 17, 64]
 
 
@@ -706,12 +669,7 @@ def _make_inputs(batch: int, width: int, dtype, seed: int, with_delta: bool = Tr
 
 
 def _oracle(gate_up, delta, limit):
-    """fp32 replication of the kernel math, same operation order.
-
-    Returns (act_f32, scale, y_ref); y_ref is garbage (nan) on zero-max rows
-    because Div(127, 0) = inf -- the kernel writes garbage there too and the
-    y*scale product is what stays correct.
-    """
+    """Return the FP32 activation, scale, and payload. The payload is undefined at scale zero."""
     gu = gate_up.float()
     if delta is not None:
         gu = gu + delta.float()
@@ -737,17 +695,14 @@ def _check(gate_up, delta, limit, tag=""):
 
     ref_act, ref_scale, ref_y = _oracle(gate_up, delta, limit)
 
-    # act: bf16/fp16 of the fp32 oracle, +-1 dtype ulp of slack for sigmoid drift
     err = (act.float() - ref_act.to(gate_up.dtype).float()).abs().max().item()
     assert err < ACT_TOL, f"{tag}: act max_err={err:.3e}"
 
-    # scale: order-free max reduce, only the division form may differ
     assert torch.allclose(scale, ref_scale, rtol=1e-3, atol=1e-7), (
         f"{tag}: scale mismatch, max={(scale - ref_scale).abs().max()}"
     )
 
-    # y payload: exact double-rounded oracle except +-1 at rounding boundaries;
-    # zero-max rows hold device garbage by contract (scale is 0, see the header)
+    # Skip payload comparisons when the row scale is zero.
     valid = ref_scale > 0
     if bool(valid.any()):
         d = (y.float() - ref_y)[valid].abs()
@@ -756,8 +711,6 @@ def _check(gate_up, delta, limit, tag=""):
         assert frac < PAYLOAD_MAX_MISMATCH_FRAC, f"{tag}: y mismatch frac={frac:.4f}"
         assert y[valid].min().item() >= -127, f"{tag}: y overflowed the int8 range"
 
-    # the real contract: dequantized output tracks the fp32 activations within
-    # one quant step on every row, including zero-max rows (garbage * 0 == 0)
     deq = y.float() * scale.unsqueeze(1)
     bound = DEQUANT_STEP_FRAC * ref_scale.unsqueeze(1) + DEQUANT_ABS_SLACK
     assert (deq - ref_act).abs().le(bound).all(), f"{tag}: dequant out of bound"
@@ -776,8 +729,7 @@ def test_width_sweep(width):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @npu_only
 def test_dtypes_delta_limit(dtype, with_delta, limit):
-    # limit 0.75 saturates most of the N(0, 0.495) mass, 2.0 clips the tails;
-    # without delta the kernel runs its hasDelta=0 branch (no inQueueDelta_)
+    # Cover both frequent and rare clamp cases.
     gate_up, delta = _make_inputs(16, 1024, dtype, seed=77, with_delta=with_delta)
     _check(gate_up, delta, limit, tag=f"{dtype} delta={with_delta} limit={limit}")
 
@@ -785,8 +737,7 @@ def test_dtypes_delta_limit(dtype, with_delta, limit):
 @pytest.mark.parametrize("batch", BATCH_SWEEP)
 @npu_only
 def test_batch_sweep(batch):
-    # W=512 -> rowsPerTile 16; numTokensPerCore = ceil(batch / aiv_num) splits
-    # the batch across blocks, block tails exercise partial tiles
+    # W=512 gives 16 rows per tile.
     gate_up, delta = _make_inputs(batch, 512, torch.bfloat16, seed=batch)
     _check(gate_up, delta, 0.0, tag=f"B={batch}")
 
@@ -794,16 +745,13 @@ def test_batch_sweep(batch):
 @pytest.mark.parametrize("batch", [769, 1024])
 @npu_only
 def test_multi_tile_blocks(batch):
-    # 1024 > 16 * 64 guarantees numTokensPerCore > rowsPerTile(512) = 16 on
-    # any part with <= 64 AIV cores, so blocks run their tile loop more than
-    # once; 769 does the same on 48-core parts
+    # These batches exercise multiple tiles per core on 48- and 64-core devices.
     gate_up, delta = _make_inputs(batch, 512, torch.bfloat16, seed=batch)
     _check(gate_up, delta, 0.0, tag=f"B={batch} multi-tile")
 
 
 @npu_only
 def test_delta_zeros_bitwise_equal_none():
-    # adding 0.0 in fp32 must not perturb a single bit vs the hasDelta=0 branch
     gate_up, _ = _make_inputs(16, 512, torch.bfloat16, seed=5)
     zeros = torch.zeros_like(gate_up)
     a1, y1, s1 = torch.ops._C_ascend.lora_add_swiglu_quant_fused(gate_up, None, 0.0)
@@ -822,9 +770,7 @@ def test_determinism_two_launches():
 
 @npu_only
 def test_zero_activation_rows():
-    # a token with an all-zero gate half has silu(0) = 0 -> whole act row 0:
-    # scale must be exactly 0 and the row must dequantize to exactly 0 no
-    # matter what int8 bytes the div-by-zero recip left in y
+    # A zero gate gives scale zero regardless of the INT8 payload.
     gate_up, delta = _make_inputs(8, 512, torch.bfloat16, seed=11)
     gate_up[:3, : gate_up.shape[1] // 2] = 0.0
     delta[:3, : gate_up.shape[1] // 2] = 0.0
@@ -836,9 +782,7 @@ def test_zero_activation_rows():
 
 @npu_only
 def test_parity_unfused_production_path():
-    # the fused epilogue must reproduce what quant_moe.py does without it:
-    # bf16 clamp -> npu_swiglu -> per-row absmax/127 dynamic quant.
-    # Also the orientation guard: a wrong silu half shows up here as O(1) error.
+    # A swapped gate/up half causes a large output error.
     gate_up, delta = _make_inputs(16, 512, torch.bfloat16, seed=23)
     limit = 2.0
     act, _, scale = _check(gate_up, delta, limit, tag="parity")
@@ -855,7 +799,6 @@ def test_parity_unfused_production_path():
 
 @npu_only
 def test_empty_batch():
-    # binding returns the shaped outputs without launching the kernel
     gate_up = torch.empty(0, 1024, device=DEV, dtype=torch.bfloat16)
     act, y, scale = torch.ops._C_ascend.lora_add_swiglu_quant_fused(gate_up, None, 0.0)
     assert act.shape == (0, 512) and act.dtype == torch.bfloat16
@@ -885,8 +828,7 @@ def test_gate_up_rejections(mutate, match):
     [
         (lambda gu: torch.zeros_like(gu[:, : gu.shape[1] // 2]), "delta shape"),
         (lambda gu: torch.zeros_like(gu).float(), "delta dtype"),
-        # right shape and dtype but strided rows: the binding checks shape and
-        # dtype before contiguity, so this must be a same-shape non-contiguous view
+        # Keep shape and dtype valid to reach the stride check.
         (
             lambda gu: torch.zeros(gu.shape[0], gu.shape[1] + 16, device=DEV, dtype=gu.dtype)[:, : gu.shape[1]],
             "delta must be contiguous",
@@ -900,9 +842,6 @@ def test_delta_rejections(delta_fn, match):
         torch.ops._C_ascend.lora_add_swiglu_quant_fused(gate_up, delta_fn(gate_up), 0.0)
 
 
-# widths not a multiple of 64 must raise at the binding, never reach the kernel.
-
-
 @pytest.mark.parametrize("width", [8, 63, 80, 2000])
 @npu_only
 def test_illegal_width_rejected(width):
@@ -911,18 +850,12 @@ def test_illegal_width_rejected(width):
         torch.ops._C_ascend.lora_add_swiglu_quant_fused(gate_up, delta, 0.0)
 
 
-# End-to-end consistency of the W8A8 MoE LoRA paths: the aux-stream overlap
-# variants (shrink_and_expand for the non-sharded path, shrink_only for fully-sharded TP) must
-# produce the same down_out as the sequential path on the same batch. The
-# grouped matmuls are einsum fakes; the quant, the LoRA kernels and the fused
-# swiglu-quant epilogue are real.
+# Mock base grouped matmuls. Use real quantization and LoRA ops.
 
 OV_ROWS, OV_E, OV_L, OV_R, OV_K, OV_I, OV_H = 8, 2, 2, 16, 128, 64, 96
-# gate_up width = 2 * OV_I = 128 -> (128 // 2) % 64 == 0: fused epilogue eligible
 
 
 def _fake_grouped_matmul(*, x, weight, scale, per_token_scale, group_list, output_dtype, **kwargs):
-    """Deterministic per-group dequant matmul standing in for the aclnn gmm."""
     q = x[0].float()
     ps = per_token_scale[0].float().reshape(q.shape[0], 1)
     w = weight[0].float()
@@ -1040,13 +973,6 @@ def native_lora_overlap_dispatch():
 @pytest.mark.parametrize("with_topk_scales", [False, True])
 @npu_only
 def test_overlap_variants_match_sequential_path(monkeypatch, with_topk_scales, native_lora_overlap_dispatch) -> None:
-    """The shrink_and_expand and shrink_only overlap modes must match the
-    sequential path.
-
-    with_topk_scales=False keeps the fused swiglu-quant epilogue eligible
-    (all three paths fuse); True disables it (all three take the unfused
-    activation + quant route).
-    """
     from vllm_ascend import envs
 
     torch.manual_seed(61)
@@ -1067,7 +993,6 @@ def test_overlap_variants_match_sequential_path(monkeypatch, with_topk_scales, n
 
 @npu_only
 def test_w8a8_ep_alltoall_matches_allgather_on_a2(monkeypatch, native_lora_overlap_dispatch) -> None:
-    """Run native LoRA on the same rank-local rows from both EP layouts."""
     from vllm_ascend import envs
 
     ctx = _make_overlap_context(fully_sharded=False)

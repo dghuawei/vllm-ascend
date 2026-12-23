@@ -24,10 +24,7 @@
 #include "torch_npu/csrc/aten/common/from_blob.h"
 
 namespace vllm_ascend {
-#ifdef VLLM_ENABLE_A2_LORA_KERNELS
-  // Combined LoRA gather index for the AllGather MoE path: aten builds the
-  // unique fp32 sort keys + at::argsort, this kernel folds the entire
-  // post-sort chain (gathers/pad/clamp/index/where) into one pass
+#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
   extern void combined_lora_idx_allgather_finalize_impl(
         void *stream,
         void *dest,

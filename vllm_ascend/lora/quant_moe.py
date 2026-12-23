@@ -59,7 +59,6 @@ def _lora_aux_stream() -> torch.npu.Stream:
 
 
 def _lora_delta_buffer(rows, width, dtype, device) -> torch.Tensor:
-    """Cache a full-width destination for shrink-and-expand overlap."""
     key = (rows, width, dtype, device)
     buf = _DELTA_BUFS.get(key)
     if buf is None:
@@ -69,13 +68,11 @@ def _lora_delta_buffer(rows, width, dtype, device) -> torch.Tensor:
 
 
 def _lora_overlap_eligible(lora_context, comm_type, num_tokens: int) -> str | None:
-    """Choose which LoRA operations to put on the auxiliary stream."""
     if not envs.VLLM_ASCEND_LORA_MOE_OVERLAP or comm_type != MoECommType.ALLGATHER:
         return None
     if not getattr(lora_context.punica_wrapper, "_lora_custom_ops", False):
         return None
-    # Overlap vector LoRA work with the base matmuls. Keep LoRA grouped
-    # matmul on the main stream, where it shares the cube cores.
+    # LoRA GMM shares cube cores with the base matmuls.
     if getattr(lora_context.punica_wrapper, "_use_torch_ops", False):
         return None
     for a, b in (
@@ -227,7 +224,6 @@ def _quantize_int8(hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
 
 
 def _activate_w13(mlp_compute_input, gate_up_out, delta):
-    """Return the floating-point activation and any fused quantization result."""
     if _fused_w13_epilogue_eligible(mlp_compute_input, mlp_compute_input.lora_context, gate_up_out):
         activated, quantized, scale = torch.ops._C_ascend.lora_add_swiglu_quant_fused(
             gate_up_out, delta, mlp_compute_input.swiglu_limit
@@ -256,8 +252,6 @@ class _LaunchedLoRA:
 
 
 class _OverlappedMoELoRA:
-    """Schedule both projections with one AllGather row index."""
-
     def __init__(self, mlp_compute_input: MoEMlpComputeInput, overlap_mode: str, main: torch.npu.Stream):
         self.mlp = mlp_compute_input
         self.context = mlp_compute_input.lora_context
@@ -296,8 +290,7 @@ class _OverlappedMoELoRA:
 
             width = sum(b.shape[-2] for b in lora_b)
             delta = _lora_delta_buffer(x.shape[0], width, self.mlp.hidden_states.dtype, x.device)
-            # The fast expand writes inactive rows as zero. BGMV clears its
-            # target slices before accumulating. The slices cover this buffer.
+            # Overwrite covers the whole uninitialized buffer, including inactive rows.
             self._apply(delta, x, lora_a, lora_b, add_inputs=False)
             return _LaunchedLoRA(self.aux.record_event(), delta=delta)
 
@@ -308,8 +301,7 @@ class _OverlappedMoELoRA:
         if launched.delta is not None:
             return launched.delta
 
-        # The final TP reduction can complete the down projection's partial
-        # LoRA sum. Gate/up still gathers rank shards before expanding.
+        # The final TP reduction completes the w2 partial sum.
         offset = lora_b[0].shape[-2] * self.context.tp_rank if down_projection else 0
         partial_expand = down_projection and getattr(self.context, "tp_size", 1) > 1
         self._apply(
@@ -449,8 +441,6 @@ def _apply_dynamic_int8_moe_lora(
     if overlap is not None:
         w2_lora = lora_context.w2_lora_a_stacked, lora_context.w2_lora_b_stacked
         w2_update = overlap.start(activated, *w2_lora)
-    # When activation and quantization are separate, w2 LoRA can start before
-    # quantization. It consumes the floating-point activation.
     if activation_quant is None:
         activation_quant = _quantize_int8(activated)
     quantized_activated, activated_scale = activation_quant

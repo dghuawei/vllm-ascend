@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from types import ModuleType
+from typing import cast
 
 import torch
 from vllm.distributed import (
@@ -25,12 +26,7 @@ def build_combined_lora_idx_allgather(
     adapter_enabled: torch.Tensor,
     num_experts: int,
 ) -> torch.Tensor:
-    """Per-row gather index into the flattened [max_loras * num_experts, ...]
-    LoRA weight stacks: ``combined_idx[row] = lora_id[row] * num_experts +
-    expert_id[row]``, or -1 when the row has no active adapter. Identical to
-    the block historically inlined in add_lora_fused_moe; extracted so the
-    w13 and w2 applies of one MoE layer can share a single build.
-    """
+    """Index flattened [adapter, expert] weights, with -1 for inactive rows."""
     expert_idx = expert_ids.view(-1).to(torch.long)
     lora_idx_safe = token_lora_mapping.clamp(min=0)
     enabled = (token_lora_mapping >= 0) & adapter_enabled[lora_idx_safe].bool()
@@ -157,8 +153,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         # PunicaWrapperBase computes this only for prefill. Decode must also
         # choose between the active-LoRA and base-only quantized MoE paths.
         self.no_lora = not any(lora_id > 0 for lora_id in mapping.index_mapping)
-        # The add_lora ops consume the prefill metadata on every batch,
-        # so prepare it for decode batches too.
+        # The dense C++ ops also need prefill metadata during decode.
         if self._lora_custom_ops:
             self._update_prefill_metadata(self.token_lora_indices)
             self._no_lora_cpu.fill_(self.no_lora)
@@ -418,14 +413,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         offset_start: int = 0,
         add_inputs: bool = True,
     ) -> None:
-        """
-        Performs the full `y += (x @ lora_a) @ lora_b * scale` LoRA apply as
-        a shrink followed by an expand. The kernel for each step (gmm / the
-        in-tree small-batch kernel / plain bgmv) is chosen inside the
-        opaque ops from tensor shape and the process-wide dispatch flags
-        (gmm work threshold, fast-kernel enable) -- there is no separate
-        "fused"/atomic op to pick between here.
-        """
+        """Apply dense LoRA in place, with kernel selection in C++."""
         y2d = y.view(-1, y.shape[-1])
         x2d = x.view(-1, x.shape[-1])
         rank = lora_b_stacked[0].size(-1) if lora_b_stacked else 0
@@ -531,17 +519,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
             return triton_ops.lora_linear(self, x, y, lora_a, lora_b, slices, scale, add_inputs)
 
-        r = lora_b[0].size(-1)
-        if (
-            self._lora_custom_ops
-            and not self._use_torch_ops
-            and r < 128
-            and all(size >= r for size in slices)
-            and x.dtype in (torch.float16, torch.bfloat16)
-            and y.dtype == x.dtype
-        ):
+        if self._lora_custom_ops:
             self.add_lora_dense(y, x, lora_a, lora_b, scale, slices, add_inputs=add_inputs)
             return
+        r = lora_b[0].size(-1)
         buffer = self._get_shrink_buffer(len(slices), x.size(0), r, x.device)
         self.add_shrink(buffer, x, lora_a, scale)
         self.add_expand(y, buffer, lora_b, slices, add_inputs=add_inputs)
@@ -673,64 +654,34 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         **kwargs,
     ) -> tuple[list[torch.Tensor], bool] | None:
         """
-        Ascend-native fused MoE LoRA: static-shape per-row gather via
-        add_lora_moe_shrink/add_lora_moe_expand (gmm / the in-tree small-batch
-        kernel / plain bgmv, chosen inside the opaque ops from tensor shape
-        and the process-wide dispatch flags -- the same dispatcher used by
-        the dense Linear LoRA path),
-        instead of grouping rows by a data-dependent ``torch.unique`` over
-        active LoRA ids. The previous ``torch.unique``/``nonzero`` version
-        produced output whose *shape* depended on tensor values, which ACL
-        Graph capture cannot record (it failed with an `aclnnUnique2` error
-        as soon as `enforce_eager` was turned off) -- every tensor below has
-        a shape that depends only on input shapes, never on values, so this
-        stays graph-capturable.
+        Apply MoE LoRA to rows already expanded by expert routing.
 
-        Return contract: every path folds the delta into ``y`` in place and
-        returns None -- the gmm-expand-cannot-accumulate-into-its-own-output
-        case (fully-sharded, slices cover the full width of ``y``) is handled
-        entirely inside add_lora_moe_expand now (a scratch buffer + explicit
-        fold), so it never surfaces to Python. ``phase="shrink"`` returns
-        ``(buffers, used_gmm)`` -- the intermediate shrink buffers plus which
-        kernel layout they're in, needed to pass back into ``phase="expand"``.
+        The previous ``torch.unique``/``nonzero`` version produced output whose *shape*
+        depended on tensor values, which ACL Graph capture cannot record
+        (it failed with an `aclnnUnique2` error as soon as `enforce_eager`
+        was turned off) -- every tensor below has a shape that depends only
+        on input shapes, never on values, so this stays graph-capturable.
 
-        Rows are already one-token-per-row. Each row needs the LoRA slot for
-        (lora_id, expert_id), so we fold both into a single gather index into
-        a ``[max_loras * num_experts, ...]`` view of the existing
-        per-(lora, expert) weight stacks:
+        Rows are already one-token-per-row (top_k_num=1). Each row needs the
+        LoRA slot for (lora_id, expert_id), so we fold both into a single
+        gather index into a ``[max_loras * num_experts, ...]`` view of the
+        existing per-(lora, expert) weight stacks:
             combined_idx[row] = lora_id[row] * num_experts + expert_id[row]
         or -1 when the row has no active adapter, mirroring the -1 sentinel
-        ``PunicaWrapperBase.token_lora_indices`` already uses. Built from
-        (expert_ids, token_lora_mapping) when not already supplied -- the
-        w13 and w2 applies of one MoE layer share one routing, so callers may
-        build it once and pass it to both.
+        ``PunicaWrapperBase.token_lora_indices`` already uses.
 
-        group_list must reflect the real per-expert grouping whenever the
-        batch could be large enough to trigger the GMM kernel internally
-        (checked via ``lora_prefers_gmm``); a caller that has already
-        confirmed GMM can't fire for this call may pass ``combined_idx``
-        again as ``group_list`` (fast-kernel/bgmv only need the per-row
-        index, not a real sorted grouping).
+        Supply a shared ``combined_idx`` for w13 and w2, or supply expert IDs
+        and use the explicit or wrapper token slots. GMM needs actual per-expert
+        row counts in ``group_list``. ``combined_idx`` is valid as a placeholder
+        only when GMM cannot run.
 
-        add_inputs=False writes the LoRA delta into ``y`` without
-        accumulating (used by the aux-stream overlap path: ``y`` is then an
-        isolated delta buffer the caller folds into the GEMM output
-        afterwards; the expand fully writes it, inactive rows as zero).
+        ``phase="shrink"`` returns ``(buffers, used_gmm)`` before collectives.
+        Pass that pair back as ``shrink_buffers`` for ``phase="expand"``.
+        Full and expand phases write into ``y`` and return ``None``.
+        ``add_inputs=False`` overwrites the output slices and zeros inactive rows.
 
-        partial_expand: fully-sharded w2-style apply only (input-sharded A,
-        full rank). Skips the dedicated shrink all-reduce and expands this
-        rank's partial sum into its tp_rank output slice; the MoE runner's
-        final TP all-reduce completes the delta
-        (sum_r(z_r @ B_r^T) == z_full @ B_r^T after reduction). The caller
-        must guarantee the final reduction covers the expanded tensor.
-
-        phase: split execution so the aux stream can overlap the shrink with
-        the base GEMM:
-          "shrink"  -- run add_lora_moe_shrink only and return the buffers
-                       (no collective); the caller later passes them back
-                       with
-          "expand"  -- run the cross-rank collective (unless folded) and
-                       add_lora_moe_expand into y.
+        ``partial_expand`` requires fully-sharded w2 with input-sharded A and
+        full LoRA rank. The caller must reduce the expanded output across TP ranks.
         """
         assert top_k_num == 1, "Ascend MoE LoRA expects pre-expanded rows (top_k_num=1)."
         experts_a = lora_a_stacked[0].shape[1]
@@ -760,30 +711,16 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 topk_weights=topk_weights if mul_routed_weight else None,
             )
         if token_lora_mapping is None and combined_idx is None:
-            # Only needed for the index build; the prebuilt-combined path
-            # does not touch it (and bare test wrappers may not carry it).
             token_lora_mapping = self.token_lora_indices
 
         x2d = x.view(-1, x.shape[-1])
         y2d = y.view(-1, y.shape[-1])
         if combined_idx is None:
-            if expert_ids is None or token_lora_mapping is None:
-                raise AssertionError(
-                    "add_lora_fused_moe requires either combined_idx or (expert_ids, token_lora_mapping)"
-                )
-            # moe_lora_apply_w13/w2 share one routing per layer
             combined_idx = build_combined_lora_idx_allgather(
-                token_lora_mapping,
-                expert_ids,
+                cast(torch.Tensor, token_lora_mapping),
+                cast(torch.Tensor, expert_ids),
                 adapter_enabled,
                 lora_a_stacked[0].shape[1],
-            )
-        if group_list is None:
-            raise ValueError(
-                "add_lora_fused_moe requires group_list -- pass the real "
-                "per-expert group list, or combined_idx again as group_list "
-                "when the caller has already confirmed lora_prefers_gmm is "
-                "false for this batch"
             )
 
         n_slices = len(lora_a_stacked)
@@ -792,9 +729,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         full_rank = lora_b_stacked[0].shape[-1]
         rank_sharded = local_rank != full_rank
         if phase == "expand":
-            if shrink_buffers is None:
-                raise ValueError('phase="expand" requires shrink_buffers from phase="shrink"')
-            buffers, used_gmm = shrink_buffers
+            buffers, used_gmm = cast(tuple[list[torch.Tensor], bool], shrink_buffers)
         else:
             buffers, used_gmm = torch.ops._C_ascend.add_lora_moe_shrink(
                 x2d,
@@ -861,20 +796,15 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         add_inputs: bool,
         topk_weights: torch.Tensor | None,
     ) -> None:
-        """Apply per-row LoRA using the wrapper's upstream BGMV backend."""
         experts_a = lora_a_stacked[0].shape[1]
         experts_b = lora_b_stacked[0].shape[1]
         num_experts = max(experts_a, experts_b)
         if combined_idx is None:
             if token_lora_mapping is None:
                 token_lora_mapping = self.token_lora_indices
-            if expert_ids is None:
-                raise AssertionError(
-                    "add_lora_fused_moe requires either combined_idx or (expert_ids, token_lora_mapping)"
-                )
             combined_idx = build_combined_lora_idx_allgather(
                 token_lora_mapping,
-                expert_ids,
+                cast(torch.Tensor, expert_ids),
                 adapter_enabled,
                 num_experts,
             )

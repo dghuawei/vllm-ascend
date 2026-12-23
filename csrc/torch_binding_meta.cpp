@@ -63,7 +63,9 @@ void sgmv_shrink_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Te
 
 void sgmv_expand_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t,
                       int64_t) {}
-#ifdef VLLM_ENABLE_A2_LORA_KERNELS
+#endif
+
+#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
 void add_lora_dense_shrink_meta(at::Tensor y, at::Tensor x, std::vector<at::Tensor> lora_a,
                                 at::Tensor lora_indices, at::Tensor seq_len,
                                 at::Tensor token_lora_indices, double scale,
@@ -95,7 +97,7 @@ void set_lora_fast_kernel_enabled_meta(bool enabled) {}
 std::tuple<at::Tensor, at::Tensor, at::Tensor> lora_add_swiglu_quant_fused_meta(
     const at::Tensor &gate_up, const c10::optional<at::Tensor> &delta, double swiglu_limit = 0.0)
 {
-    // sym-safe: dynamo traces a dynamic token count through here
+    // sym-safe: preserve the symbolic token count.
     auto batch = gate_up.sym_size(0);
     auto width = gate_up.sym_size(1) / 2;
     return {at::empty_symint(c10::SymDimVector{batch, width}, gate_up.options()),
@@ -108,12 +110,11 @@ at::Tensor build_combined_lora_idx_allgather_meta(at::Tensor dest, at::Tensor to
                                         int64_t first_expert_idx, int64_t num_experts,
                                         int64_t top_k)
 {
-    // sym-safe numel: dynamo traces dynamic shapes through here
+    // sym-safe numel: preserve the symbolic routing size.
     return at::empty_symint(c10::SymDimVector{dest.sym_numel()}, dest.options().dtype(at::kLong));
 }
 
 
-#endif
 #endif
 
 void device_print_meta(c10::string_view msg)
@@ -1781,8 +1782,6 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
     ops.impl("sgmv_shrink", &vllm_ascend::meta::sgmv_shrink_meta);
     ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
-#ifdef VLLM_ENABLE_A2_LORA_KERNELS
-    // Fused LoRA apply (gmm prefill / bgmv decode)
     ops.impl("add_lora_dense_shrink", &vllm_ascend::meta::add_lora_dense_shrink_meta);
     ops.impl("add_lora_dense_expand", &vllm_ascend::meta::add_lora_dense_expand_meta);
     ops.impl("add_lora_moe_shrink", &vllm_ascend::meta::add_lora_moe_shrink_meta);
@@ -1791,7 +1790,6 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("set_lora_fast_kernel_enabled", &vllm_ascend::meta::set_lora_fast_kernel_enabled_meta);
     ops.impl("lora_add_swiglu_quant_fused", &vllm_ascend::meta::lora_add_swiglu_quant_fused_meta);
     ops.impl("build_combined_lora_idx_allgather", &vllm_ascend::meta::build_combined_lora_idx_allgather_meta);
-#endif
 #endif
     // grouped_matmul_swiglu_quant_weight_nz meta implementation
     ops.impl("grouped_matmul_swiglu_quant_weight_nz", &vllm_ascend::meta::grouped_matmul_swiglu_quant);

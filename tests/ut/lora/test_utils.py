@@ -54,21 +54,15 @@ def test_refresh_all_lora_classes_prepends_ascend_wrappers() -> None:
         lora_utils._all_lora_classes = original
 
 
-# Scatter-based permutation gather on the AlltoAll MoE LoRA path
-# (replaces the int64 argsort that falls back to AiCpu).
-
-
 def test_gather_by_row_permutation_matches_argsort():
-    """The scatter-based permutation gather must equal values[argsort(m)]."""
     for seed in range(6):
         g = torch.Generator().manual_seed(seed)
         n = torch.randint(8, 200, (1,), generator=g).item()
         values = torch.randint(-1, 3, (n,), generator=g)
         perm = torch.randperm(n, generator=g)
-        # full permutation
         out = _gather_by_row_permutation(values, perm)
         assert out.shape == (n,)
         assert torch.equal(out, values[torch.argsort(perm)])
-        # -1 entries sort first, exactly like plain argsort
+        # Negative entries sort first.
         perm[-3:] = -1
         assert torch.equal(_gather_by_row_permutation(values, perm), values[torch.argsort(perm)])
