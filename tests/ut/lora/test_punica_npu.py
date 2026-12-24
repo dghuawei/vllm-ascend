@@ -68,6 +68,7 @@ def _make_wrapper(
     _LORA_WRAPPERS[wrapper._wrapper_id] = wrapper
     # The compiled ops read this flag on CPU.
     wrapper._no_lora_cpu = torch.tensor(no_lora, dtype=torch.bool)
+    # PunicaWrapperBase exposes these as read-only properties.
     wrapper.batch_size = 1
     wrapper.max_length = 1
     wrapper.token_nums = 1

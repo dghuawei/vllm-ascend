@@ -398,9 +398,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
         if self.no_lora:
             return
+        # Embedding layer only need expand op
+        expand_fun: Callable = self._expand_prefill if self._use_sgmv() else self._expand_decode
         x = x.to(torch.float32)
-        expand = self._expand_prefill if self._use_sgmv() else self._expand_decode
-        expand(y, x, lora_b_stacked, add_inputs)
+        expand_fun(y, x, lora_b_stacked, add_inputs)
 
     def add_lora_dense(
         self,
@@ -633,21 +634,26 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         lora_a_stacked: tuple[torch.Tensor, ...],
         lora_b_stacked: tuple[torch.Tensor, ...],
         *,
+        topk_weights: torch.Tensor | None = None,
+        sorted_token_ids: torch.Tensor | None = None,
         expert_ids: torch.Tensor | None = None,
+        num_tokens_post_padded: torch.Tensor | None = None,
+        max_lora_rank: int = 0,
+        top_k_num: int = 1,
+        shrink_config=None,
+        expand_config=None,
         adapter_enabled: torch.Tensor,
+        mul_routed_weight: bool = False,
         fully_sharded: bool = False,
-        partial_expand: bool = False,
         offset: int = 0,
         token_lora_mapping: torch.Tensor | None = None,
+        partial_expand: bool = False,
         group_list: torch.Tensor | None = None,
         group_list_type: int = 1,
         combined_idx: torch.Tensor | None = None,
         add_inputs: bool = True,
         phase: str = "full",
         shrink_buffers: tuple[list[torch.Tensor], bool] | None = None,
-        top_k_num: int = 1,
-        topk_weights: torch.Tensor | None = None,
-        mul_routed_weight: bool = False,
         **kwargs,
     ) -> tuple[list[torch.Tensor], bool] | None:
         """

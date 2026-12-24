@@ -271,20 +271,23 @@ def _recover_moe_lora_routing_allgather(lora_context, expanded_row_idx, topk_ids
     # Unique keys put inactive pairs last without changing the graph shape.
     keys = torch.where(active, dest, num_pairs + torch.arange(num_pairs, device=dest.device))
     # FP32 sort keys avoid AiCPU on A2.
-    inv = torch.argsort(keys.to(torch.float32))
-    expert_per_row = topk_ids.reshape(-1)[inv].to(torch.long)
+    inv_perm = torch.argsort(keys.to(torch.float32))
+    expert_per_row = topk_ids.reshape(-1)[inv_perm].to(torch.long)
 
     # token_lora_indices is a 1D LongTensor sized to max_num_batched_tokens
     # (host-known constant). TP-split dispatch uses shard-local slots.
-    lora_indices = getattr(lora_context, "split_lora_indices", None)
-    if lora_indices is None:
-        lora_indices = lora_context.punica_wrapper.token_lora_indices
+    token_lora_indices = getattr(lora_context, "split_lora_indices", None)
+    if token_lora_indices is None:
+        token_lora_indices = lora_context.punica_wrapper.token_lora_indices
+    orig_token = inv_perm // top_k
     num_tokens = topk_ids.numel() // top_k
-    if lora_indices.numel() < num_tokens:
-        lora_indices = torch.nn.functional.pad(lora_indices, (0, num_tokens - lora_indices.numel()), value=-1)
-    lora_per_row = lora_indices[inv // top_k]
+    if token_lora_indices.numel() < num_tokens:
+        token_lora_indices = torch.nn.functional.pad(
+            token_lora_indices, (0, num_tokens - token_lora_indices.numel()), value=-1
+        )
+    lora_per_row = token_lora_indices[orig_token]
 
-    return expert_per_row, torch.where(active[inv], lora_per_row, -1)
+    return expert_per_row, torch.where(active[inv_perm], lora_per_row, -1)
 
 
 def _build_combined_lora_idx_allgather(lora_context, expanded_row_idx, topk_ids):
@@ -398,8 +401,8 @@ def moe_lora_apply_w13(
 
     Returns the delta if it was not folded into ``gate_up_out``.
     """
-    expert_ids, slots = lora_routing if lora_routing is not None else (None, None)
-    if expert_ids is not None and expert_ids.numel() == 0:
+    expert_per_row, lora_per_row = lora_routing if lora_routing is not None else (None, None)
+    if expert_per_row is not None and expert_per_row.numel() == 0:
         return None
     combined_idx = getattr(lora_context, "combined_lora_idx_allgather", None)
     if lora_routing is not None:
@@ -408,7 +411,7 @@ def moe_lora_apply_w13(
             from vllm_ascend.lora.punica_npu import build_combined_lora_idx_allgather
 
             combined_idx = build_combined_lora_idx_allgather(
-                slots, expert_ids, lora_context.adapter_enabled, _lora_expert_count(lora_context)
+                lora_per_row, expert_per_row, lora_context.adapter_enabled, _lora_expert_count(lora_context)
             )
         lora_context.combined_lora_idx_allgather = combined_idx
     if combined_idx is not None and combined_idx.numel() == 0:
@@ -418,10 +421,10 @@ def moe_lora_apply_w13(
         x=hidden_states,
         lora_a_stacked=lora_context.w13_lora_a_stacked,
         lora_b_stacked=lora_context.w13_lora_b_stacked,
-        expert_ids=expert_ids,
+        expert_ids=expert_per_row,
         adapter_enabled=lora_context.adapter_enabled,
         fully_sharded=getattr(lora_context, "fully_sharded", False),
-        token_lora_mapping=slots,
+        token_lora_mapping=lora_per_row,
         group_list=group_list,
         group_list_type=group_list_type,
         combined_idx=combined_idx,
@@ -430,8 +433,8 @@ def moe_lora_apply_w13(
 
 def moe_lora_apply_w2(lora_context, *, down_out, silu_out, lora_routing, group_list=None, group_list_type=1):
     """Apply w2 LoRA and clear the per-forward indices."""
-    expert_ids, slots = lora_routing if lora_routing is not None else (None, None)
-    if expert_ids is not None and expert_ids.numel() == 0:
+    expert_per_row, lora_per_row = lora_routing if lora_routing is not None else (None, None)
+    if expert_per_row is not None and expert_per_row.numel() == 0:
         reset_lora_indices(lora_context)
         return
     combined_idx = getattr(lora_context, "combined_lora_idx_allgather", None)
@@ -448,12 +451,12 @@ def moe_lora_apply_w2(lora_context, *, down_out, silu_out, lora_routing, group_l
             x=silu_out,
             lora_a_stacked=lora_context.w2_lora_a_stacked,
             lora_b_stacked=lora_context.w2_lora_b_stacked,
-            expert_ids=expert_ids,
+            expert_ids=expert_per_row,
             adapter_enabled=lora_context.adapter_enabled,
             fully_sharded=fully_sharded,
             partial_expand=partial_expand,
             offset=offset,
-            token_lora_mapping=slots,
+            token_lora_mapping=lora_per_row,
             group_list=group_list,
             group_list_type=group_list_type,
             combined_idx=combined_idx,
