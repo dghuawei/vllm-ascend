@@ -290,7 +290,7 @@ def _recover_moe_lora_routing_allgather(lora_context, expanded_row_idx, topk_ids
 def _build_combined_lora_idx_allgather(lora_context, expanded_row_idx, topk_ids):
     """Build the gather index shared by w13 and w2."""
     if (
-        getattr(lora_context.punica_wrapper, "_lora_custom_ops", False) is not True
+        not lora_context.punica_wrapper._lora_custom_ops
         or expanded_row_idx.dtype not in (torch.int32, torch.int64)
         or topk_ids.dtype not in (torch.int32, torch.int64)
         or expanded_row_idx.numel() == 0
@@ -306,8 +306,10 @@ def _build_combined_lora_idx_allgather(lora_context, expanded_row_idx, topk_ids)
         slots = getattr(lora_context, "split_lora_indices", None)
         if slots is None:
             slots = lora_context.punica_wrapper.token_lora_indices
+
     if slots.dtype != torch.long or not expanded_row_idx.is_contiguous() or not topk_ids.is_contiguous():
         return _build_combined_lora_idx_allgather_torch(lora_context, expanded_row_idx, topk_ids)
+
     return torch.ops._C_ascend.build_combined_lora_idx_allgather(
         expanded_row_idx,
         topk_ids,

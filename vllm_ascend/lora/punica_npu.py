@@ -519,9 +519,6 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
             return triton_ops.lora_linear(self, x, y, lora_a, lora_b, slices, scale, add_inputs)
 
-        if self._lora_custom_ops:
-            self.add_lora_dense(y, x, lora_a, lora_b, scale, slices, add_inputs=add_inputs)
-            return
         r = lora_b[0].size(-1)
         buffer = self._get_shrink_buffer(len(slices), x.size(0), r, x.device)
         self.add_shrink(buffer, x, lora_a, scale)
