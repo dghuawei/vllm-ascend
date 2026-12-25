@@ -766,6 +766,19 @@ def test_add_lora_linear_allocates_fp32_buffer_via_add_lora_dense() -> None:
     assert buffer.dtype == torch.float32
 
 
+def test_build_combined_lora_idx_allgather_bounds_lora_slots() -> None:
+    combined = build_combined_lora_idx_allgather(
+        torch.tensor([-1, 2, 3]), torch.tensor([0, 1, 2]), torch.tensor([1, 1, 1]), 4
+    )
+    assert torch.equal(combined, torch.tensor([-1, 9, -1]))
+
+    combined = build_combined_lora_idx_allgather(
+        torch.tensor([0, -1, 3]), torch.tensor([0, 1, 2]), torch.empty(0, dtype=torch.int32), 4
+    )
+    assert torch.equal(combined, torch.tensor([-1, -1, -1]))
+    assert combined.is_contiguous()
+
+
 def test_add_lora_fused_moe_decode_routes_to_fused_add_lora_op() -> None:
     wrapper = _make_wrapper()
     a = torch.ones(2, 4, 2, 8)

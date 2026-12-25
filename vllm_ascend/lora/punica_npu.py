@@ -27,9 +27,12 @@ def build_combined_lora_idx_allgather(
     num_experts: int,
 ) -> torch.Tensor:
     """Index flattened [adapter, expert] weights, with -1 for inactive rows."""
+    if adapter_enabled.numel() == 0:
+        return torch.full_like(token_lora_mapping, -1).contiguous()
     expert_idx = expert_ids.view(-1).to(torch.long)
-    lora_idx_safe = token_lora_mapping.clamp(min=0)
-    enabled = (token_lora_mapping >= 0) & adapter_enabled[lora_idx_safe].bool()
+    lora_idx_safe = token_lora_mapping.clamp(min=0, max=adapter_enabled.numel() - 1)
+    valid_lora = (token_lora_mapping >= 0) & (token_lora_mapping < adapter_enabled.numel())
+    enabled = valid_lora & adapter_enabled[lora_idx_safe].bool()
     return torch.where(
         enabled,
         lora_idx_safe * num_experts + expert_idx,

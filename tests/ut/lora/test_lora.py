@@ -1000,6 +1000,36 @@ def test_shapes_are_value_independent():
     assert len(shapes) == 1
 
 
+def test_ep_combined_idx_uses_torch_fallback():
+    from vllm_ascend.lora.fused_moe import _build_combined_lora_idx_allgather
+
+    ctx = _make_context(
+        top_k=1,
+        use_ep=True,
+        local_num_experts=4,
+        token_lora_indices=torch.zeros(2, dtype=torch.long),
+    )
+    ctx.punica_wrapper._lora_custom_ops = True
+    ctx.adapter_enabled = torch.ones(2, dtype=torch.int32)
+    ctx.w13_lora_a_stacked = (torch.empty(1, 4),)
+    expanded_row_idx = torch.tensor([0], dtype=torch.int32)
+    topk_ids = torch.tensor([[0]], dtype=torch.int64)
+    expected = torch.tensor([0], dtype=torch.long)
+
+    with (
+        patch(
+            "vllm_ascend.lora.fused_moe._build_combined_lora_idx_allgather_torch",
+            return_value=expected,
+        ) as torch_fallback,
+        patch.object(torch.ops, "_C_ascend", create=True) as ascend_ops,
+    ):
+        result = _build_combined_lora_idx_allgather(ctx, expanded_row_idx, topk_ids)
+
+    assert result is expected
+    torch_fallback.assert_called_once_with(ctx, expanded_row_idx, topk_ids)
+    ascend_ops.build_combined_lora_idx_allgather.assert_not_called()
+
+
 def _legacy_chain(ctx, dest, topk_ids):
     from vllm_ascend.lora.fused_moe import (
         _recover_moe_lora_routing_allgather,

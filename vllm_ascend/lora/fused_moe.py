@@ -293,7 +293,8 @@ def _recover_moe_lora_routing_allgather(lora_context, expanded_row_idx, topk_ids
 def _build_combined_lora_idx_allgather(lora_context, expanded_row_idx, topk_ids):
     """Build the gather index shared by w13 and w2."""
     if (
-        not lora_context.punica_wrapper._lora_custom_ops
+        getattr(lora_context, "use_ep", False)
+        or not lora_context.punica_wrapper._lora_custom_ops
         or expanded_row_idx.dtype not in (torch.int32, torch.int64)
         or topk_ids.dtype not in (torch.int32, torch.int64)
         or expanded_row_idx.numel() == 0
