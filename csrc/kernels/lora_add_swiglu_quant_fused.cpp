@@ -19,7 +19,6 @@ constexpr uint32_t UB_BLOCK_FLOATS = 8;
 constexpr uint32_t FP32_PER_REPEAT = 64; // vector ops are 256-byte aligned
 constexpr float SWIGLU_BETA = 1.0f;
 constexpr float INT8_MAX_VALUE = 127.0f;
-constexpr float FLOAT_MAX_VALUE = 3.402823466e+38f;
 constexpr uint32_t MAX_WIDTH = FP32_PER_REPEAT * FP32_PER_REPEAT;
 
 template <typename scalar_t>

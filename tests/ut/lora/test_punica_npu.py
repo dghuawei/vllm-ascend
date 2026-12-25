@@ -557,6 +557,44 @@ def test_add_lora_fused_moe_masks_disabled_adapter_rows() -> None:
     assert torch.equal(combined, torch.tensor([-1, 6]))
 
 
+def test_add_lora_fused_moe_rejects_unexpanded_rows() -> None:
+    wrapper = _make_wrapper()
+    with pytest.raises(AssertionError, match="top_k_num=1"):
+        wrapper.add_lora_fused_moe(
+            torch.zeros(1, 4),
+            torch.ones(1, 4),
+            (torch.ones(1, 1, 2, 4),),
+            (torch.ones(1, 1, 4, 2),),
+            expert_ids=torch.tensor([0]),
+            adapter_enabled=torch.tensor([1]),
+            top_k_num=2,
+        )
+
+
+def test_add_lora_fused_moe_scales_shrink_buffer_by_routed_weight() -> None:
+    wrapper = _make_wrapper()
+
+    def _shrink(x, a, shrink_out, idx, scale):
+        shrink_out.fill_(2.0)
+
+    wrapper.bgmv_shrink.side_effect = _shrink
+    a = torch.ones(1, 1, 2, 4)
+    b = torch.ones(1, 1, 4, 2)
+    wrapper.add_lora_fused_moe(
+        torch.zeros(2, 4),
+        torch.ones(2, 4),
+        (a,),
+        (b,),
+        expert_ids=torch.tensor([0, 0]),
+        adapter_enabled=torch.tensor([1]),
+        token_lora_mapping=torch.tensor([0, 0]),
+        mul_routed_weight=True,
+        topk_weights=torch.tensor([0.5, 1.5]),
+    )
+    delta = wrapper.bgmv_expand_slice.call_args.args[0]
+    torch.testing.assert_close(delta, torch.tensor([[1.0, 1.0], [3.0, 3.0]]))
+
+
 def test_add_lora_logits_uses_sampler_indices() -> None:
     wrapper = _make_wrapper()
     y = torch.zeros(2, 8)
@@ -1203,44 +1241,6 @@ def test_add_lora_fused_moe_fallback_matches_fused() -> None:
     _assert_close_to(y_fused, ref)
     _assert_close_to(y_fb, ref)
     _assert_close_to(y_fused, y_fb.float())
-
-
-def test_add_lora_fused_moe_rejects_unexpanded_rows() -> None:
-    wrapper = _make_wrapper()
-    with pytest.raises(AssertionError, match="top_k_num=1"):
-        wrapper.add_lora_fused_moe(
-            torch.zeros(1, 4),
-            torch.ones(1, 4),
-            (torch.ones(1, 1, 2, 4),),
-            (torch.ones(1, 1, 4, 2),),
-            expert_ids=torch.tensor([0]),
-            adapter_enabled=torch.tensor([1]),
-            top_k_num=2,
-        )
-
-
-def test_add_lora_fused_moe_scales_shrink_buffer_by_routed_weight() -> None:
-    wrapper = _make_wrapper()
-
-    def _shrink(x, a, shrink_out, idx, scale):
-        shrink_out.fill_(2.0)
-
-    wrapper.bgmv_shrink.side_effect = _shrink
-    a = torch.ones(1, 1, 2, 4)
-    b = torch.ones(1, 1, 4, 2)
-    wrapper.add_lora_fused_moe(
-        torch.zeros(2, 4),
-        torch.ones(2, 4),
-        (a,),
-        (b,),
-        expert_ids=torch.tensor([0, 0]),
-        adapter_enabled=torch.tensor([1]),
-        token_lora_mapping=torch.tensor([0, 0]),
-        mul_routed_weight=True,
-        topk_weights=torch.tensor([0.5, 1.5]),
-    )
-    delta = wrapper.bgmv_expand_slice.call_args.args[0]
-    torch.testing.assert_close(delta, torch.tensor([[1.0, 1.0], [3.0, 3.0]]))
 
 
 @pytest.mark.parametrize(

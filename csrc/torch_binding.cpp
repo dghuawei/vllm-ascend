@@ -15,8 +15,6 @@
  */
 
 #include <dlfcn.h>
-#include <algorithm>
-#include <numeric>
 #include <torch/extension.h>
 #include <torch/library.h>
 #include <torch/version.h>

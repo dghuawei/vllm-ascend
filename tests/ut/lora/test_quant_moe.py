@@ -307,14 +307,6 @@ def test_validate_skips_when_backend_has_no_activation_check() -> None:
         )
 
 
-def test_dynamic_int8_lora_requires_allgather_routing_metadata() -> None:
-    mlp_input = _make_input(expanded_row_idx=None, topk_ids=None)
-    with patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx:
-        extra_ctx.moe_comm_type = MoECommType.ALLGATHER
-        with pytest.raises(AssertionError, match="expanded_row_idx"):
-            quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
-
-
 def test_dynamic_int8_lora_rejects_quantized_routed_activations() -> None:
     mlp_input = _make_input(
         hidden_states=torch.ones(2, 4, dtype=torch.int8),
@@ -323,6 +315,14 @@ def test_dynamic_int8_lora_rejects_quantized_routed_activations() -> None:
     with patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx:
         extra_ctx.moe_comm_type = MoECommType.ALLGATHER
         with pytest.raises(AssertionError, match="BF16/FP16"):
+            quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
+
+
+def test_dynamic_int8_lora_requires_allgather_routing_metadata() -> None:
+    mlp_input = _make_input(expanded_row_idx=None, topk_ids=None)
+    with patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx:
+        extra_ctx.moe_comm_type = MoECommType.ALLGATHER
+        with pytest.raises(AssertionError, match="expanded_row_idx"):
             quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
 
 
@@ -640,7 +640,6 @@ def test_overwrite_delta_matches_inplace(rows, rank):
         run_delta(delta, xx, a, b)
         y_delta = base + delta
         err = (y_ip.float() - y_delta.float()).abs().max().item()
-        print(f"{tag} rows={rows} r{rank}: inplace-vs-delta {err:.2e}")
         assert err < 1e-2, err
 
 

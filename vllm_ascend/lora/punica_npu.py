@@ -687,6 +687,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         full LoRA rank. The caller must reduce the expanded output across TP ranks.
         """
         assert top_k_num == 1, "Ascend MoE LoRA expects pre-expanded rows (top_k_num=1)."
+
+        # enable_moe_shared_loras=True case
         experts_a = lora_a_stacked[0].shape[1]
         experts_b = lora_b_stacked[0].shape[1]
         if (
