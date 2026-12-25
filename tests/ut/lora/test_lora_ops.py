@@ -545,6 +545,35 @@ def test_w13_and_w2_share_one_combined_idx():
     assert not hasattr(ctx, "combined_lora_idx_allgather")
 
 
+@pytest.mark.parametrize("rows", [0, 4])
+def test_allgather_cached_idx_does_not_require_routing_pair(rows):
+    ctx = _make_context(rows)
+    combined_idx = torch.arange(rows, dtype=torch.long)
+    ctx.combined_lora_idx_allgather = combined_idx
+    captured = []
+
+    def record(y, x, **kw):
+        captured.append(kw.get("combined_idx"))
+
+    ctx.punica_wrapper.add_lora_fused_moe.side_effect = record
+    moe_lora_apply_w13(
+        ctx,
+        gate_up_out=torch.empty(rows, 2 * INTER),
+        hidden_states=torch.empty(rows, H),
+        lora_routing=None,
+    )
+    moe_lora_apply_w2(
+        ctx,
+        down_out=torch.empty(rows, H),
+        silu_out=torch.empty(rows, INTER),
+        lora_routing=None,
+    )
+
+    assert len(captured) == (2 if rows else 0)
+    assert all(idx is combined_idx for idx in captured)
+    assert not hasattr(ctx, "combined_lora_idx_allgather")
+
+
 def test_stale_stash_falls_back_to_rebuild():
     rows = 10
     ctx = _make_context(rows, stale_idx=torch.full((rows + 7,), -1, dtype=torch.long))

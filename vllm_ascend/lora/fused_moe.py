@@ -394,18 +394,21 @@ def moe_lora_apply_w13(
     Called from ``unquant_apply_mlp`` right after the base gate_up GMM.
 
     Args:
-        lora_routing: (expert_per_row, lora_per_row) pre-computed by the
-            caller via _recover_moe_lora_routing (AllGather) or
-            _recover_moe_lora_routing_all2all (AlltoAll).
+        lora_routing: None for AllGather with a cached combined index, or
+            (expert_per_row, lora_per_row) for AlltoAll.
         group_list: Per-expert row counts for GMM.
 
     Returns the delta if it was not folded into ``gate_up_out``.
     """
-    expert_per_row, lora_per_row = lora_routing if lora_routing is not None else (None, None)
-    if expert_per_row is not None and expert_per_row.numel() == 0:
-        return None
-    combined_idx = getattr(lora_context, "combined_lora_idx_allgather", None)
-    if lora_routing is not None:
+    if lora_routing is None:
+        # AllGather callers pre-build the shared combined index.
+        expert_per_row = lora_per_row = None
+        combined_idx = getattr(lora_context, "combined_lora_idx_allgather", None)
+    else:
+        # AlltoAll supplies fresh routing; never reuse the AllGather cache.
+        expert_per_row, lora_per_row = lora_routing
+        if expert_per_row.numel() == 0:
+            return None
         combined_idx = None
         if getattr(lora_context.punica_wrapper, "_lora_custom_ops", False) is True:
             from vllm_ascend.lora.punica_npu import build_combined_lora_idx_allgather
@@ -433,10 +436,13 @@ def moe_lora_apply_w13(
 
 def moe_lora_apply_w2(lora_context, *, down_out, silu_out, lora_routing, group_list=None, group_list_type=1):
     """Apply w2 LoRA and clear the per-forward indices."""
-    expert_per_row, lora_per_row = lora_routing if lora_routing is not None else (None, None)
-    if expert_per_row is not None and expert_per_row.numel() == 0:
-        reset_lora_indices(lora_context)
-        return
+    if lora_routing is None:
+        expert_per_row = lora_per_row = None
+    else:
+        expert_per_row, lora_per_row = lora_routing
+        if expert_per_row.numel() == 0:
+            reset_lora_indices(lora_context)
+            return
     combined_idx = getattr(lora_context, "combined_lora_idx_allgather", None)
     if combined_idx is not None and combined_idx.numel() != down_out.shape[0]:
         combined_idx = None
