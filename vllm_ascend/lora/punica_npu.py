@@ -751,24 +751,19 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         output_slices = [b.shape[-2] for b in lora_b_stacked]
         fold_partial = partial_expand and not rank_sharded
         if fully_sharded and not fold_partial and get_tensor_model_parallel_world_size() > 1:
-            if used_gmm:
-                if rank_sharded:
-                    # w13-style: A is rank-sharded; gather the rank axis.
-                    T = x2d.shape[0]
-                    for s in range(n_slices):
-                        v = buffers[s].view(T, max_loras, local_rank)
-                        buffers[s] = tensor_model_parallel_all_gather(v, dim=-1).reshape(T, max_loras * full_rank)
-                else:
-                    # w2-style: A is unsharded; shrink outputs are partial
-                    # sums over this rank's input shard.
-                    for s in range(n_slices):
-                        buffers[s] = tensor_model_parallel_all_reduce(buffers[s])
+            if used_gmm and rank_sharded:
+                # w13-style: A is rank-sharded; gather the rank axis.
+                T = x2d.shape[0]
+                for s in range(n_slices):
+                    v = buffers[s].view(T, max_loras, local_rank)
+                    buffers[s] = tensor_model_parallel_all_gather(v, dim=-1).reshape(T, max_loras * full_rank)
+            elif rank_sharded:
+                buffers[0] = tensor_model_parallel_all_gather(buffers[0], dim=-1)
             else:
-                stacked = buffers[0]
-                if rank_sharded:
-                    buffers[0] = tensor_model_parallel_all_gather(stacked, dim=-1)
-                else:
-                    buffers[0] = tensor_model_parallel_all_reduce(stacked)
+                # w2-style: A is unsharded; shrink outputs are partial
+                # sums over this rank's input shard.
+                for s in range(n_slices if used_gmm else 1):
+                    buffers[s] = tensor_model_parallel_all_reduce(buffers[s])
         torch.ops._C_ascend.add_lora_moe_expand(
             y2d,
             buffers,
@@ -798,6 +793,12 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         add_inputs: bool,
         topk_weights: torch.Tensor | None,
     ) -> None:
+        """TODO: Native C++ ops do not yet support all fallback cases:
+        A) Torch/Triton and non-ATB backends;
+        B) shared-expert indices and non-1 group lists;
+        C) routed weights and unsupported native shapes.
+        Remove this fallback once the kernels are updated.
+        """
         experts_a = lora_a_stacked[0].shape[1]
         experts_b = lora_b_stacked[0].shape[1]
         num_experts = max(experts_a, experts_b)
