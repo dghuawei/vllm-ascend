@@ -688,45 +688,45 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         """
         assert top_k_num == 1, "Ascend MoE LoRA expects pre-expanded rows (top_k_num=1)."
 
-        # enable_moe_shared_loras=True case
         experts_a = lora_a_stacked[0].shape[1]
         experts_b = lora_b_stacked[0].shape[1]
-        if (
+        use_bgmv = (
             not self._lora_custom_ops
             or group_list_type != 1
             or experts_a != experts_b
             or self._use_torch_ops
             or mul_routed_weight
-        ):
-            if phase != "full":
-                raise NotImplementedError("phase-split MoE LoRA apply requires the fused Ascend kernels")
+        )
+        if use_bgmv and phase != "full":
+            raise NotImplementedError("phase-split MoE LoRA apply requires the fused Ascend kernels")
+
+        num_experts = max(experts_a, experts_b)
+        if combined_idx is None:
+            if token_lora_mapping is None:
+                token_lora_mapping = self.token_lora_indices
+            combined_idx = build_combined_lora_idx_allgather(
+                cast(torch.Tensor, token_lora_mapping),
+                cast(torch.Tensor, expert_ids),
+                adapter_enabled,
+                num_experts,
+            )
+
+        if use_bgmv:
             return self._add_lora_fused_moe_bgmv(
                 y,
                 x,
                 lora_a_stacked,
                 lora_b_stacked,
-                expert_ids=expert_ids,
-                adapter_enabled=adapter_enabled,
                 fully_sharded=fully_sharded,
                 partial_expand=partial_expand,
                 offset=offset,
-                token_lora_mapping=token_lora_mapping,
                 combined_idx=combined_idx,
                 add_inputs=add_inputs,
                 topk_weights=topk_weights if mul_routed_weight else None,
             )
-        if token_lora_mapping is None and combined_idx is None:
-            token_lora_mapping = self.token_lora_indices
 
         x2d = x.view(-1, x.shape[-1])
         y2d = y.view(-1, y.shape[-1])
-        if combined_idx is None:
-            combined_idx = build_combined_lora_idx_allgather(
-                cast(torch.Tensor, token_lora_mapping),
-                cast(torch.Tensor, expert_ids),
-                adapter_enabled,
-                lora_a_stacked[0].shape[1],
-            )
 
         n_slices = len(lora_a_stacked)
         max_loras = lora_a_stacked[0].shape[0]
@@ -791,30 +791,20 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         lora_a_stacked: tuple[torch.Tensor, ...],
         lora_b_stacked: tuple[torch.Tensor, ...],
         *,
-        expert_ids: torch.Tensor | None,
-        adapter_enabled: torch.Tensor,
         fully_sharded: bool,
         partial_expand: bool,
         offset: int,
-        token_lora_mapping: torch.Tensor | None,
-        combined_idx: torch.Tensor | None,
+        combined_idx: torch.Tensor,
         add_inputs: bool,
         topk_weights: torch.Tensor | None,
     ) -> None:
         experts_a = lora_a_stacked[0].shape[1]
         experts_b = lora_b_stacked[0].shape[1]
         num_experts = max(experts_a, experts_b)
-        if combined_idx is None:
-            if token_lora_mapping is None:
-                token_lora_mapping = self.token_lora_indices
-            combined_idx = build_combined_lora_idx_allgather(
-                token_lora_mapping,
-                cast(torch.Tensor, expert_ids),
-                adapter_enabled,
-                num_experts,
-            )
         shrink_idx = expand_idx = combined_idx
         if experts_a != experts_b:
+            # Shared W13 A or W2 B stores one matrix per adapter, while
+            # the other factor still uses the flattened expert index.
             shared_idx = torch.where(combined_idx >= 0, combined_idx // num_experts, -1).contiguous()
             if experts_a == 1:
                 shrink_idx = shared_idx
@@ -840,10 +830,12 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             a_flat = a.view(-1, rank, a.shape[-1])
             b_flat = b.view(-1, out_size, b.shape[-1])
 
-            self.bgmv_shrink(x2d, a_flat, shrink_out.zero_(), shrink_idx, 1.0)
+            shrink_out.zero_()
+            self.bgmv_shrink(x2d, a_flat, shrink_out, shrink_idx, 1.0)
             delta = shrink_out
             rank_sharded = rank != b.shape[-1]
-            if fully_sharded and (rank_sharded or not partial_expand) and get_tensor_model_parallel_world_size() > 1:
+            fold_partial = partial_expand and not rank_sharded
+            if fully_sharded and not fold_partial and get_tensor_model_parallel_world_size() > 1:
                 if rank_sharded:
                     delta = tensor_model_parallel_all_gather(delta, dim=-1)
                 else:
