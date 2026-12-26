@@ -492,6 +492,26 @@ def test_lora_linear_kernel_allocates_fp32_buffer_when_missing() -> None:
     wrapper.add_expand.assert_called_once()
 
 
+def test_lora_linear_kernel_custom_ops_uses_dense_path() -> None:
+    wrapper = _make_wrapper()
+    wrapper._lora_shrink_buffers = {}
+    wrapper._max_num_batched_tokens = 8
+    wrapper.add_lora_dense = Mock()
+    wrapper.add_shrink = Mock()
+    wrapper.add_expand = Mock()
+    x = torch.ones(3, 8, dtype=torch.bfloat16)
+    y = torch.zeros(3, 16, dtype=torch.bfloat16)
+    a = (torch.ones(2, 1, 4, 8, dtype=torch.bfloat16),)
+    b = (torch.ones(2, 1, 16, 4, dtype=torch.bfloat16),)
+
+    result = wrapper._lora_linear_kernel(y, x, a, b, 0.5, (16,), add_inputs=False)
+
+    assert result is None
+    wrapper.add_lora_dense.assert_called_once_with(y, x, a, b, 0.5, (16,), add_inputs=False)
+    wrapper.add_shrink.assert_not_called()
+    wrapper.add_expand.assert_not_called()
+
+
 def test_add_lora_fused_moe_builds_graph_safe_combined_index() -> None:
     wrapper = _make_wrapper(custom_ops=False)
     max_loras, num_experts, rank, in_f, out_f = 2, 4, 8, 16, 32
